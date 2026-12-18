@@ -166,7 +166,16 @@ class ConfigScreenState extends State<ConfigScreen> {
     var failed = false;
     final restore = !data.calibrationDirty;
     try {
-      await api.previewPanel(restore ? {} : data.firmware.calibrationValues);
+      final settings = restore
+          ? <String, dynamic>{}
+          : data.firmware.calibrationValues;
+      await api.previewPanel(settings);
+      if (data.draft['panel_precision'] == 1 &&
+          (restore || !supportsHalfDuty(settings))) {
+        final actual = await api.read('config/dmxnode');
+        data.confirmed['panel_precision'] = data.draft['panel_precision'] =
+            actual['panel_precision'];
+      }
     } catch (_) {
       failed = true;
     }
@@ -187,7 +196,11 @@ class ConfigScreenState extends State<ConfigScreen> {
     await _panelRequest;
   }
 
-  Future<void> selectPattern(ConfigFile data, String? name) async {
+  Future<void> selectPattern(
+    ConfigFile data,
+    String? name, {
+    bool? fine,
+  }) async {
     if (busy) return;
     setState(() => _patternBusy = true);
     try {
@@ -196,6 +209,7 @@ class ConfigScreenState extends State<ConfigScreen> {
       await stopPreview();
       if (pending) await sendPreview(data);
       if (name != null) await api.setPanelPattern(name);
+      if (fine != null) await api.setPanelPrecision(fine);
       final actual = await api.read('config/dmxnode');
       if (!mounted || current != data) return;
       if (actual['panel_pattern'] is! String) {
@@ -205,6 +219,7 @@ class ConfigScreenState extends State<ConfigScreen> {
       // Refresh only output status. Keep calibration and unrelated drafts intact.
       for (final key in [
         'panel_pattern',
+        'panel_precision',
         'panel_state',
         'panel_peak',
         'panel_bottom_peak',
@@ -215,7 +230,9 @@ class ConfigScreenState extends State<ConfigScreen> {
           data.confirmed[key] = data.draft[key] = actual[key];
         }
       }
-      _patternUnconfirmed = name != null && actual['panel_pattern'] != name;
+      _patternUnconfirmed =
+          (name != null && actual['panel_pattern'] != name) ||
+          (fine != null && actual['panel_precision'] != (fine ? 1 : 0));
     } catch (_) {
       _patternUnconfirmed = true;
     } finally {
@@ -959,6 +976,7 @@ class ConfigScreenState extends State<ConfigScreen> {
               !(spec.calibration && key == 'panel_preview') &&
               !(selected == 'config/dmxnode' &&
                   (key == 'panel_wiring' ||
+                      key == 'panel_precision' ||
                       key == 'panel_independent' ||
                       secondControls.contains(key))) &&
               !colours.contains(key) &&
@@ -1043,6 +1061,40 @@ class ConfigScreenState extends State<ConfigScreen> {
                     ],
                   ),
                   const SizedBox(height: 7),
+                  if (spec.dualCalibration &&
+                      data.draft['panel_precision'] is int)
+                    Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 12,
+                      children: [
+                        TextButton.icon(
+                          key: const ValueKey('precision-mode'),
+                          icon: Icon(
+                            data.draft['panel_precision'] == 1
+                                ? Icons.check_box
+                                : Icons.check_box_outline_blank,
+                            size: 18,
+                          ),
+                          label: const Text('Half-duty PWM'),
+                          onPressed:
+                              busy ||
+                                  (data.draft['panel_precision'] == 0 &&
+                                      !supportsHalfDuty(data.draft))
+                              ? null
+                              : () => selectPattern(
+                                  data,
+                                  null,
+                                  fine: data.draft['panel_precision'] == 0,
+                                ),
+                        ),
+                        Text(
+                          supportsHalfDuty(data.draft)
+                              ? 'Experimental · Resets on reboot'
+                              : 'Requires brightness × gain at or below 50% on both panels.',
+                          style: caption,
+                        ),
+                      ],
+                    ),
                   PanelCorrections(
                     data: data,
                     keys: controls,

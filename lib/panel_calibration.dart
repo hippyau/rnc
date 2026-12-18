@@ -29,6 +29,45 @@ Color panelSample(Settings values, int level) {
   return Color.fromARGB(255, channel('red'), channel('green'), channel('blue'));
 }
 
+// Mirror both H3 encoder paths. Counts describe PWM drive, not light output.
+List<int> panelPwm(Settings profile, int level, bool fine) {
+  final gamma = (profile['panel_gamma_tenths'] ?? 10) / 10;
+  final curve = ((fine ? 65535 : 255) * math.pow(level / 255, gamma)).round();
+  int pulses(String channel) {
+    final scale =
+        (profile['panel_${channel}_gain'] as int) *
+        (profile['panel_brightness'] as int);
+    if (fine) {
+      const denominator = 65535 * 5000;
+      return (curve * scale * 84 + denominator ~/ 2) ~/ denominator;
+    }
+    return (curve * scale ~/ 10000) * 84 ~/ 255;
+  }
+
+  return [pulses('red'), pulses('green'), pulses('blue')];
+}
+
+bool supportsHalfDuty(Settings values) {
+  for (final prefix in [
+    'panel',
+    if (values['panel_independent'] == 1) 'panel2',
+  ]) {
+    for (final channel in ['red', 'green', 'blue']) {
+      if (values['${prefix}_brightness'] * values['${prefix}_${channel}_gain'] >
+          5000) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+Color pwmSample(Settings profile, int level, bool fine) {
+  final rgb = panelPwm(profile, level, fine);
+  int drive(int i) => (rgb[i] * 255 / (fine ? 168 : 84)).round();
+  return Color.fromARGB(255, drive(0), drive(1), drive(2));
+}
+
 class PanelCorrections extends StatelessWidget {
   const PanelCorrections({
     super.key,
@@ -209,12 +248,33 @@ class PanelCalibration extends StatelessWidget {
   Widget preview() {
     final initial = profile(data.confirmed);
     final current = profile(data.draft);
-    final saved = [for (int i = 0; i <= 255; i++) panelSample(initial, i)];
-    final draft = [for (int i = 0; i <= 255; i++) panelSample(current, i)];
+    final compare =
+        data.firmware.dualCalibration && data.draft['panel_precision'] is int;
+    final fine =
+        compare &&
+        data.draft['panel_precision'] == 1 &&
+        supportsHalfDuty(data.draft);
+    final level = switch (data.draft['panel_pattern']) {
+      'grey25' => 64,
+      'grey75' => 191,
+      _ => 128,
+    };
+    List<Color> ramp(Settings profile, bool half) => [
+      for (int i = 0; i <= 255; i++)
+        compare ? pwmSample(profile, i, half) : panelSample(profile, i),
+    ];
+    final saved = ramp(initial, fine && supportsHalfDuty(data.confirmed));
+    final draft = ramp(current, fine);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Text('Grey ramp preview', style: caption),
+        if (compare)
+          Text(
+            '${(level * 100 / 255).round()}% grey · RGB pulses  ${panelPwm(current, level, fine).join(' / ')}',
+            style: caption,
+          )
+        else
+          const Text('Grey ramp preview', style: caption),
         const SizedBox(height: 8),
         CustomPaint(
           size: const Size(double.infinity, 86),

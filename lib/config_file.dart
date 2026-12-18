@@ -114,6 +114,12 @@ class ConfigApi {
     throw ArgumentError('Unsupported configuration path: $file');
   }
 
+  Future<void> setPanelPrecision(bool enabled) => _post(
+    '/json/action/pattern',
+    {'panel_precision': enabled ? 1 : 0},
+    allowEmpty: true,
+  );
+
   Future<void> setPanelPattern(String pattern) {
     if (!panelPatterns.containsKey(pattern) &&
         !matchingPatterns.containsKey(pattern)) {

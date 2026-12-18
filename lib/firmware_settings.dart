@@ -116,6 +116,7 @@ class FirmwareSettings {
           (key == 'panel_independent' && !dualCalibration) ||
           (secondControls.contains(key) && !independent) ||
           const {
+            'panel_precision',
             'panel_preview',
             'panel_pattern',
             'panel_peak',

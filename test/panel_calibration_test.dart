@@ -28,6 +28,11 @@ class _Panel extends ConfigApi {
     if (!fail) pattern = name;
   }
 
+  @override
+  Future<void> setPanelPrecision(bool enabled) async {
+    saved['panel_precision'] = enabled ? 1 : 0;
+  }
+
   Completer<void>? delay;
 
   @override
@@ -86,6 +91,45 @@ const dual = {
 };
 
 void main() {
+  test('pulse counts on the right panel at 25% grey', () {
+    final profile = {
+      ...defaults,
+      'panel_brightness': 100,
+      'panel_red_gain': 39,
+      'panel_green_gain': 33,
+      'panel_blue_gain': 33,
+    };
+    expect(panelPwm(profile, 64, false), [7, 6, 6]);
+    expect(panelPwm(profile, 64, true), [16, 14, 14]);
+    expect(supportsHalfDuty(profile), isTrue);
+    expect(supportsHalfDuty({...profile, 'panel_red_gain': 51}), isFalse);
+  });
+
+  testWidgets('half duty is a live action and respects calibration headroom', (
+    t,
+  ) async {
+    await t.binding.setSurfaceSize(const Size(1200, 1100));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final panel = _Panel()
+      ..saved = {...dual, 'panel_precision': 0, 'panel_brightness': 50}
+      ..pattern = 'grey50';
+    await _open(t, panel);
+    final button = find.byKey(const ValueKey('precision-mode'));
+    expect(find.textContaining('RGB pulses  21 / 21 / 21'), findsOneWidget);
+    await t.tap(button);
+    await t.pumpAndSettle();
+    expect(panel.saved['panel_precision'], 1);
+    expect(find.textContaining('RGB pulses  42 / 42 / 42'), findsOneWidget);
+    expect(panel.writes, isEmpty);
+    expect(panel.previews, isEmpty);
+    await t.tap(button);
+    await t.pumpAndSettle();
+    adjust(t, 'panel_brightness', 51);
+    await t.pumpAndSettle();
+    expect(t.widget<TextButton>(button).onPressed, isNull);
+    expect(panel.previews.last.containsKey('panel_precision'), isFalse);
+  });
+
   testWidgets('separate corrections follow chain order and preview together', (
     t,
   ) async {
