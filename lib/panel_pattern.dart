@@ -11,10 +11,12 @@ class PanelPattern extends StatelessWidget {
     required this.uncertain,
     required this.select,
     this.align,
+    this.failedHost,
     this.matching = false,
   });
 
   final VoidCallback? align;
+  final String? failedHost;
   final String pattern;
   final bool matching;
   final bool busy;
@@ -124,9 +126,11 @@ class PanelPattern extends StatelessWidget {
                   ],
                 ),
               if (uncertain)
-                const Text(
-                  'Output unconfirmed. Refresh or return to sACN.',
-                  style: TextStyle(color: accent),
+                Text(
+                  failedHost == null
+                      ? 'Output unconfirmed. Refresh or return to sACN.'
+                      : 'Output unconfirmed. Request to $failedHost failed. Check power and Ethernet, then refresh.',
+                  style: const TextStyle(color: accent),
                 ),
             ],
           );

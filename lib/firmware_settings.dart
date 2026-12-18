@@ -44,9 +44,21 @@ const panelControls = {
 
 String secondKey(String key) => key.replaceFirst('panel_', 'panel2_');
 String primaryKey(String key) => key.replaceFirst('panel2_', 'panel_');
-final secondControls = panelControls.keys.map(secondKey).toSet();
+final fineControls = {
+  for (final key in panelControls.keys)
+    key == 'panel_gamma_tenths' ? 'panel_gamma_hundredths' : '${key}_tenths':
+        key,
+};
+bool isFineKey(String key) => fineControls.containsKey(primaryKey(key));
+String controlKey(String key) =>
+    fineControls[primaryKey(key)] ?? primaryKey(key);
+final secondControls = {
+  ...panelControls.keys,
+  ...fineControls.keys,
+}.map(secondKey).toSet();
 final calibrationKeys = {
   ...panelControls.keys,
+  ...fineControls.keys,
   'panel_independent',
   ...secondControls,
 };
@@ -77,12 +89,22 @@ class FirmwareSettings {
       );
   bool get independent => dualCalibration && values['panel_independent'] == 1;
 
+  bool get fineCalibration =>
+      livePanel &&
+      fineControls.keys.every(
+        (key) =>
+            values[key] is int &&
+            (!dualCalibration || values[secondKey(key)] is int),
+      );
+  Iterable<String> get controls =>
+      fineCalibration ? fineControls.keys : panelControls.keys;
+
   Map<String, dynamic> get calibrationValues => {
-    for (final key in panelControls.keys)
+    for (final key in controls)
       if (values.containsKey(key)) key: values[key],
     if (dualCalibration) 'panel_independent': values['panel_independent'],
     if (independent)
-      for (final key in secondControls) key: values[key],
+      for (final key in controls.map(secondKey)) key: values[key],
   };
 
   bool get network => file == 'config/network' || file == 'network.txt';
@@ -113,6 +135,8 @@ class FirmwareSettings {
     }.contains(key),
     'config/dmxnode' =>
       key == 'panel_wiring' ||
+          (panelControls.containsKey(controlKey(key)) &&
+              isFineKey(key) != fineCalibration) ||
           (key == 'panel_independent' && !dualCalibration) ||
           (secondControls.contains(key) && !independent) ||
           const {
@@ -300,6 +324,10 @@ class FirmwareSettings {
   }
 
   (int, int)? range(String key) {
+    if (file == 'config/dmxnode' && isFineKey(key)) {
+      final base = formRanges['$file/${controlKey(key)}']!;
+      return (10 * base.$1, 10 * base.$2);
+    }
     if (file == 'config/dmxnode' && secondControls.contains(key)) {
       key = primaryKey(key);
     }

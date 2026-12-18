@@ -193,7 +193,7 @@ class ConfigFile {
   );
 
   Settings get copyFirstPanel => {
-    for (final key in panelControls.keys) secondKey(key): draft[key],
+    for (final key in firmware.controls) secondKey(key): draft[key],
   };
 
   void updateCalibration(Settings values) {
@@ -201,7 +201,9 @@ class ConfigFile {
     // profile available if the user toggles linking before saving.
     if (values['panel_independent'] == 1 &&
         confirmed['panel_independent'] == 0 &&
-        secondControls.every((key) => draft[key] == confirmed[key])) {
+        firmware.controls
+            .map(secondKey)
+            .every((key) => draft[key] == confirmed[key])) {
       draft.addAll(copyFirstPanel);
     }
     draft.addAll(values);

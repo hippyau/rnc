@@ -18,13 +18,14 @@ class _Panel extends ConfigApi {
   _Panel() : super(Uri.parse, modern: true);
   final previews = <Settings>[], writes = <Settings>[];
   Settings active = {}, saved = {...defaults};
-  bool live = true, fail = false;
+  bool live = true, fail = false, offline = false;
   String? pattern;
   final actions = <String>[];
 
   @override
   Future<void> setPanelPattern(String name) async {
     actions.add(name);
+    if (offline) throw TimeoutException("offline");
     if (!fail) pattern = name;
   }
 
@@ -91,6 +92,172 @@ const dual = {
 };
 
 void main() {
+  testWidgets('lost connection hides stale matching controls until retry', (
+    t,
+  ) async {
+    await t.binding.setSurfaceSize(const Size(1100, 960));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final panel = _Panel()
+      ..saved = {...dual, 'panel_independent': 1}
+      ..pattern = 'off'
+      ..offline = true;
+    await _open(t, panel);
+    await t.tap(find.text('Match panels'));
+    await t.pumpAndSettle();
+    expect(panel.actions, ['grey25']);
+    expect(find.textContaining('Request to 192.0.2.1 failed'), findsOneWidget);
+    expect(find.textContaining('Matching paused'), findsOneWidget);
+    expect(find.byType(Slider), findsNothing);
+    panel.offline = false;
+    await t.tap(find.text('25% grey'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Matching paused'), findsNothing);
+    expect(find.byKey(const ValueKey('panel2_brightness')), findsOneWidget);
+    expect(panel.writes, isEmpty);
+  });
+
+  testWidgets('match either panel by PWM step and return to previous pattern', (
+    t,
+  ) async {
+    await t.binding.setSurfaceSize(const Size(1200, 1000));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final panel = _Panel()
+      ..saved = {
+        ...dual,
+        'panel_wiring': 9,
+        'panel_precision': 0,
+        for (final prefix in ['panel', 'panel2']) ...{
+          '${prefix}_brightness_tenths': 750,
+          '${prefix}_gamma_hundredths': 100,
+          for (final c in ['red', 'green', 'blue'])
+            '${prefix}_${c}_gain_tenths': 1000,
+        },
+      }
+      ..pattern = 'ramps';
+    await _open(t, panel);
+    Future<void> tap(String text) async {
+      await t.tap(find.text(text).last);
+      await t.pumpAndSettle();
+    }
+
+    await tap('Match panels');
+    expect(panel.active['panel_independent'], 1);
+    expect(panel.pattern, 'grey25');
+    await tap('75% grey');
+    expect(panel.pattern, 'grey75');
+    expect(find.text('Reference · Panel 1 · Right'), findsOneWidget);
+    expect(find.byKey(const ValueKey('panel_brightness_tenths')), findsNothing);
+    await t.tap(find.byKey(const ValueKey('pulse--1')));
+    await t.pumpAndSettle();
+    final b = panel.active['panel2_brightness_tenths'] as int;
+    int pulses(int n) =>
+        panelPwm({'panel_brightness_tenths': n}, 191, false).first;
+    expect(pulses(b), lessThan(pulses(750)));
+    expect(pulses(b + 1), pulses(750));
+    expect(panel.active['panel_brightness_tenths'], 750);
+    await tap('Panel 1 · Right');
+    await tap('Red');
+    expect(panel.pattern, 'red');
+    adjust(t, 'panel_red_gain_tenths', 927);
+    await tap('50% grey');
+    expect(panel.active['panel_red_gain_tenths'], 927);
+    expect(panel.active['panel2_red_gain_tenths'], 1000);
+    adjust(t, 'panel_gamma_hundredths', 111);
+    await tap('Check bands');
+    expect(panel.active['panel_gamma_hundredths'], 111);
+    expect(panel.active['panel2_brightness_tenths'], b);
+    await tap('Finish matching');
+    expect(panel.pattern, 'ramps');
+    expect(panel.writes, isEmpty);
+    expect(find.text('Save'), findsOneWidget);
+  });
+
+  testWidgets('fractional calibration previews and saves only fine keys', (
+    t,
+  ) async {
+    await t.binding.setSurfaceSize(const Size(1200, 1200));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final panel = _Panel()
+      ..saved = {
+        ...dual,
+        'panel_independent': 1,
+        'panel_precision': 0,
+        for (final prefix in ['panel', 'panel2']) ...{
+          '${prefix}_brightness_tenths': 750,
+          '${prefix}_gamma_hundredths': 100,
+          for (final c in ['red', 'green', 'blue'])
+            '${prefix}_${c}_gain_tenths': 1000,
+        },
+      }
+      ..pattern = 'grey50';
+    await _open(t, panel);
+    Finder control(String key) => find.byKey(ValueKey(key));
+    expect(control('panel_brightness'), findsNothing);
+    await t.tap(control('decrease-panel2_green_gain_tenths'));
+    await t.pumpAndSettle();
+    expect(panel.active['panel2_green_gain_tenths'], 999);
+    expect(panel.active['panel_green_gain_tenths'], 1000);
+    expect(find.text('99.9%'), findsOneWidget);
+    await t.tap(control('edit-panel2_gamma_hundredths'));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(TextFormField), '1.13');
+    await t.tap(find.text('Set'));
+    await t.pumpAndSettle();
+    expect(panel.active['panel2_gamma_hundredths'], 113);
+    await t.tap(control('increase-panel_brightness_tenths'));
+    await t.pumpAndSettle();
+    expect(panel.active['panel_brightness_tenths'], 751);
+    await t.tap(find.text('Save'));
+    await t.pumpAndSettle();
+    expect(panel.writes.single['panel2_green_gain_tenths'], 999);
+    expect(panel.writes.single.containsKey('panel2_green_gain'), isFalse);
+    expect(panel.writes.single.length, 11);
+    expect(find.text('Save'), findsNothing);
+    await t.tap(find.text('Copy panel 1'));
+    await t.pumpAndSettle();
+    expect(panel.active['panel2_gamma_hundredths'], 100);
+    expect(panel.active['panel2_brightness_tenths'], 751);
+  });
+
+  testWidgets('fine controls change one panel in firmware steps', (t) async {
+    await t.binding.setSurfaceSize(const Size(1200, 1100));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final panel = _Panel()..saved = {...dual, 'panel_independent': 1};
+    await _open(t, panel);
+    Finder control(String name) => find.byKey(ValueKey(name));
+    expect(
+      t.widget<IconButton>(control('increase-panel2_red_gain')).onPressed,
+      isNull,
+    );
+    expect(
+      t.widget<IconButton>(control('decrease-panel2_gamma_tenths')).onPressed,
+      isNull,
+    );
+    await t.tap(control('panel2_red_gain'));
+    await t.pumpAndSettle();
+    expect(panel.previews, isEmpty);
+    await t.tap(control('decrease-panel2_red_gain'));
+    await t.pumpAndSettle();
+    expect(panel.active['panel2_red_gain'], 99);
+    expect(panel.active['panel_red_gain'], 100);
+    await t.tap(control('increase-panel2_gamma_tenths'));
+    await t.pumpAndSettle();
+    expect(panel.active['panel2_gamma_tenths'], 11);
+    expect(find.text('1.1'), findsOneWidget);
+    final drag = await t.startGesture(
+      t.getCenter(control('edit-panel2_brightness')),
+    );
+    await drag.moveBy(const Offset(-20, 0));
+    await t.pump(const Duration(milliseconds: 80));
+    expect(panel.active['panel2_brightness'], 74);
+    await drag.moveBy(const Offset(-12, 0));
+    await drag.up();
+    await t.pumpAndSettle();
+    expect(panel.active['panel2_brightness'], 73);
+    expect(panel.active['panel_brightness'], 75);
+    expect(panel.writes, isEmpty);
+  });
+
   test('pulse counts on the right panel at 25% grey', () {
     final profile = {
       ...defaults,

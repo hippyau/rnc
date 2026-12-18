@@ -67,6 +67,7 @@ class ConfigScreenState extends State<ConfigScreen> {
   bool _layoutMatching = false;
   bool _patternBusy = false;
   bool _patternUnconfirmed = false;
+  bool _patternRequestFailed = false;
   bool get busy => saving || _patternBusy;
   int generation = 0;
 
@@ -230,11 +231,19 @@ class ConfigScreenState extends State<ConfigScreen> {
           data.confirmed[key] = data.draft[key] = actual[key];
         }
       }
+      _patternRequestFailed = false;
+      if (data.firmware.livePanel &&
+          data.firmware.calibrationValues.entries.any(
+            (entry) => actual[entry.key] != entry.value,
+          )) {
+        _previewFailed = true;
+      }
       _patternUnconfirmed =
           (name != null && actual['panel_pattern'] != name) ||
           (fine != null && actual['panel_precision'] != (fine ? 1 : 0));
     } catch (_) {
       _patternUnconfirmed = true;
+      _patternRequestFailed = true;
     } finally {
       if (mounted) setState(() => _patternBusy = false);
     }
@@ -550,11 +559,20 @@ class ConfigScreenState extends State<ConfigScreen> {
     final form = GlobalKey<FormState>();
     final bounds = data.firmware.range(key);
     final gamma =
-        data.firmware.calibration && primaryKey(key) == 'panel_gamma_tenths';
+        data.firmware.calibration && controlKey(key) == 'panel_gamma_tenths';
     final label = data.firmware.calibration
-        ? panelControls[primaryKey(key)] ?? prettyConfigText(key)
+        ? panelControls[controlKey(key)] ?? prettyConfigText(key)
         : prettyConfigText(key);
-    var input = gamma ? calibrationValue(key, current) : '$current';
+    final decimal = gamma || (data.firmware.calibration && isFineKey(key));
+    final factor = calibrationFactor(key);
+    final hint = gamma
+        ? (factor == 100
+              ? '1.00 – 3.00 in steps of 0.01'
+              : '1.0 – 3.0 in steps of 0.1')
+        : '${(bounds?.$1 ?? 0) / factor} – 100.0 in steps of 0.1';
+    var input = decimal
+        ? calibrationValue(key, current).replaceAll('%', '')
+        : '$current';
     final result = await showDialog<String>(
       context: context,
       builder: (dialog) {
@@ -569,28 +587,30 @@ class ConfigScreenState extends State<ConfigScreen> {
             child: TextFormField(
               autofocus: true,
               initialValue: input,
-              keyboardType: gamma
+              keyboardType: decimal
                   ? const TextInputType.numberWithOptions(decimal: true)
                   : current is num
                   ? TextInputType.number
                   : TextInputType.text,
               decoration: InputDecoration(
-                helperText: gamma
-                    ? '1.0 – 3.0 in steps of 0.1'
+                helperText: decimal
+                    ? hint
                     : bounds == null
                     ? null
                     : '${bounds.$1} – ${bounds.$2}',
                 errorMaxLines: 2,
               ),
               validator: (value) {
-                if (gamma) {
+                if (decimal) {
                   final number = double.tryParse(value ?? '');
                   if (number == null ||
                       !number.isFinite ||
-                      number < 1 ||
-                      number > 3 ||
-                      number * 10 != (number * 10).round()) {
-                    return 'Enter 1.0 to 3.0 in steps of 0.1.';
+                      bounds == null ||
+                      number < bounds.$1 / factor ||
+                      number > bounds.$2 / factor ||
+                      (number * factor - (number * factor).round()).abs() >
+                          1e-8) {
+                    return 'Enter $hint.';
                   }
                   return null;
                 }
@@ -611,13 +631,13 @@ class ConfigScreenState extends State<ConfigScreen> {
       },
     );
     if (!mounted || result == null) return;
-    final value = gamma
-        ? (double.parse(result) * 10).round()
+    final value = decimal
+        ? (double.parse(result) * factor).round()
         : current is num
         ? num.parse(result)
         : result;
     if (data.firmware.calibration &&
-        panelControls.containsKey(primaryKey(key))) {
+        panelControls.containsKey(controlKey(key))) {
       updateCalibration(data, {key: value});
     } else {
       setState(() => data.draft[key] = value);
@@ -845,8 +865,8 @@ class ConfigScreenState extends State<ConfigScreen> {
           if (spec.dualCalibration && key == 'panel_independent')
             spec.independent ? 'Adjust separately' : 'Both use panel 1'
           else if (spec.calibration &&
-              panelControls.containsKey(primaryKey(key)))
-            '${spec.independent ? (secondControls.contains(key) ? "Panel 2 " : "Panel 1 ") : ""}${panelControls[primaryKey(key)]} ${calibrationValue(key, data.draft[key])}'
+              panelControls.containsKey(controlKey(key)))
+            '${spec.independent ? (secondControls.contains(key) ? "Panel 2 " : "Panel 1 ") : ""}${panelControls[controlKey(key)]} ${calibrationValue(key, data.draft[key])}'
           else
             prettyConfigText(key),
     ].join(', ');
@@ -931,7 +951,7 @@ class ConfigScreenState extends State<ConfigScreen> {
         : _layoutPattern;
     final query = search?.toLowerCase().trim() ?? '';
     bool matches(String key) =>
-        '$key ${prettyConfigText(key)} ${spec.calibration && panelControls.containsKey(primaryKey(key)) ? 'colour calibration rgb' : fieldGroup(selected, key)}'
+        '$key ${prettyConfigText(key)} ${spec.calibration && panelControls.containsKey(controlKey(key)) ? 'colour calibration rgb' : fieldGroup(selected, key)}'
             .toLowerCase()
             .contains(query);
     final showPanels =
@@ -953,7 +973,7 @@ class ConfigScreenState extends State<ConfigScreen> {
         .toList();
     final controls = [
       if (spec.calibration)
-        for (final key in panelControls.keys)
+        for (final key in spec.controls)
           if (data.draft.containsKey(key) &&
               (matches(key) ||
                   (spec.dualCalibration &&
@@ -976,6 +996,8 @@ class ConfigScreenState extends State<ConfigScreen> {
               !(spec.calibration && key == 'panel_preview') &&
               !(selected == 'config/dmxnode' &&
                   (key == 'panel_wiring' ||
+                      (panelControls.containsKey(controlKey(key)) &&
+                          !spec.controls.contains(key)) ||
                       key == 'panel_precision' ||
                       key == 'panel_independent' ||
                       secondControls.contains(key))) &&
@@ -1003,6 +1025,7 @@ class ConfigScreenState extends State<ConfigScreen> {
                 : null,
             busy: busy,
             uncertain: _patternUnconfirmed,
+            failedHost: _patternRequestFailed ? widget.ipaddress : null,
             select: (name) => selectPattern(data, name),
           ),
         Expanded(
@@ -1096,6 +1119,9 @@ class ConfigScreenState extends State<ConfigScreen> {
                       ],
                     ),
                   PanelCorrections(
+                    key: ObjectKey(data),
+                    uncertain: _patternUnconfirmed || _previewFailed,
+                    test: (name) => selectPattern(data, name),
                     data: data,
                     keys: controls,
                     change: (values) => updateCalibration(data, values),
