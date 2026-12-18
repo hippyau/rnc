@@ -226,6 +226,10 @@ class ConfigScreenState extends State<ConfigScreen> {
         'panel_bottom_peak',
         'panel_refresh_count',
         'panel_frame_count',
+        'panel_replaced',
+        'panel_partial',
+        'panel_rx_errors',
+        'panel_encode_max_us',
       ]) {
         if (actual.containsKey(key) && data.draft.containsKey(key)) {
           data.confirmed[key] = data.draft[key] = actual[key];
@@ -880,6 +884,10 @@ class ConfigScreenState extends State<ConfigScreen> {
         'panel_bottom_peak' => ('Bottom half peak', '$value / 255'),
         'panel_refresh_count' => ('Refresh count', '$value'),
         'panel_frame_count' => ('Frame count', '$value'),
+        'panel_replaced' => ('Replaced frames', '$value'),
+        'panel_partial' => ('Partial frames', '$value'),
+        'panel_rx_errors' => ('Ethernet RX errors', '$value'),
+        'panel_encode_max_us' => ('Max encode time', '$value µs'),
         'failsafe_timeout_ms' => (
           'Signal loss',
           value is num ? '${value / 1000} s' : '$value ms',

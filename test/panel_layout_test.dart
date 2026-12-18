@@ -63,6 +63,19 @@ Future<_Wall> _open(WidgetTester t) async {
 }
 
 void main() {
+  test('H3 diagnostic counters are excluded from settings writes', () {
+    final status = {
+      'panel_replaced': 1,
+      'panel_partial': 2,
+      'panel_rx_errors': 3,
+      'panel_encode_max_us': 1400,
+    };
+    final spec = FirmwareSettings('config/dmxnode', status);
+    for (final field in status.keys) {
+      expect(spec.readOnly(field), isTrue);
+    }
+  });
+
   testWidgets(
     'front-view controls encode all 16 order and orientation combinations',
     (t) async {

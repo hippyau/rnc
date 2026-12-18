@@ -75,6 +75,10 @@ String fieldGroup(String path, String key) {
         'panel_bottom_peak',
         'panel_refresh_count',
         'panel_frame_count',
+        'panel_replaced',
+        'panel_partial',
+        'panel_rx_errors',
+        'panel_encode_max_us',
         'panel_state',
         'failsafe_timeout_ms',
       }.contains(key)) {
