@@ -12,6 +12,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:prompt_dialog/prompt_dialog.dart';
 
 import 'confignodescreen.dart';
+import 'connector.dart';
 import 'controlnodescreen.dart';
 import 'searchingscreen.dart';
 import 'nodes.dart';
@@ -262,15 +263,10 @@ class _RCMConfigAppState extends State<RCMConfigApp> {
                         horizontalTitleGap: 10,
                         minLeadingWidth: 20,
                         enabled: !busy,
-                        leading: Icon(
-                          entry.value.udpOnly
-                              ? Icons.sensors
-                              : entry.value.type.contains('LTC')
-                              ? Icons.timer_outlined
-                              : Icons.router_outlined,
-                          size: 20,
-                          color: selected == entry.key ? ink : muted,
-                        ),
+                        leading: ConnectorPhoto(entry.value),
+                        trailing: entry.value.udpOnly
+                            ? const Icon(Icons.sensors, size: 16, color: muted)
+                            : null,
                         title: Text(
                           entry.value.name,
                           style: const TextStyle(fontWeight: FontWeight.w600),
@@ -350,6 +346,10 @@ class _RCMConfigAppState extends State<RCMConfigApp> {
         children: [
           Row(
             children: [
+              if (compact && MediaQuery.sizeOf(context).width >= 420) ...[
+                ConnectorPhoto(node, size: 38),
+                const SizedBox(width: 10),
+              ],
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -424,7 +424,9 @@ class _RCMConfigAppState extends State<RCMConfigApp> {
                 : ConfigScreen(
                     key: config,
                     ipaddress: ip,
-                    rgbPanel: node.output.toLowerCase().contains("rgb panel"),
+                    rgbPanel: node.outputType.toLowerCase().contains(
+                      "rgb panel",
+                    ),
                   ),
           ),
         ],

@@ -20,7 +20,11 @@ class NodeRecord {
   String timeCodeString = "00:00:00:00";
   String timeCodeType = "1";
 
-  String output = '';
+  String outputType = '';
+  String outputCount = '';
+  String get output => outputType.isEmpty
+      ? ''
+      : '$outputType  ·  $outputCount ${udpOnly ? "outputs" : "ports"}';
   bool udpOnly = false;
   ConfigApi? api;
 }
@@ -48,7 +52,8 @@ class NodeRecords {
     foundDevices[ip] = NodeRecord()
       ..name = info.name
       ..type = info.type
-      ..output = '${info.output}  ·  ${info.count} outputs'
+      ..outputType = info.output
+      ..outputCount = '${info.count}'
       ..udpOnly = true;
   }
 
@@ -90,9 +95,10 @@ class NodeRecords {
       record.name = name is String && name.trim().isNotEmpty ? name.trim() : ip;
       record.type = type;
       final output = node['output'] ?? node['port'];
-      record.output = output is Map && output['type'] is String
-          ? '${output["type"]}  ·  ${output["count"] ?? "–"} ports'
+      record.outputType = output is Map && output['type'] is String
+          ? output['type']
           : '';
+      record.outputCount = output is Map ? '${output["count"] ?? "–"}' : '';
       record.httpPort = port;
       record.udpOnly = false;
       record.api = ConfigApi(

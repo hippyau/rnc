@@ -44,3 +44,7 @@ flutter:
   assets:
     - graphics/xlr5.jpg
     - graphics/ltc3.jpg
+    - graphics/hub75.jpg
+    - graphics/pixel.jpg
+    - graphics/midi.jpg
+    - graphics/ethernet.jpg
