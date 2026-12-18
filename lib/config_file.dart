@@ -115,7 +115,8 @@ class ConfigApi {
   }
 
   Future<void> setPanelPattern(String pattern) {
-    if (!panelPatterns.containsKey(pattern)) {
+    if (!panelPatterns.containsKey(pattern) &&
+        !matchingPatterns.containsKey(pattern)) {
       throw ArgumentError.value(pattern, 'pattern');
     }
     return _post('/json/action/pattern', {
@@ -124,7 +125,7 @@ class ConfigApi {
   }
 
   Future<void> previewPanel(Settings calibration) {
-    if (!calibration.keys.every(panelControls.containsKey)) {
+    if (!calibration.keys.every(calibrationKeys.contains)) {
       throw ArgumentError('Only panel calibration can be previewed');
     }
     return _post('/json/action/panel', calibration, allowEmpty: true);
@@ -177,24 +178,47 @@ class ConfigFile {
   final Settings draft;
 
   late final firmware = FirmwareSettings(file, draft);
-  Iterable<String> get changed =>
-      draft.keys.where((key) => draft[key] != confirmed[key]);
+  Iterable<String> get changed => draft.keys.where(
+    (key) =>
+        draft[key] != confirmed[key] &&
+        !(secondControls.contains(key) &&
+            firmware.dualCalibration &&
+            !firmware.independent),
+  );
+
+  Settings get copyFirstPanel => {
+    for (final key in panelControls.keys) secondKey(key): draft[key],
+  };
+
+  void updateCalibration(Settings values) {
+    // Seed a new profile from the current draft. Keep a separately edited
+    // profile available if the user toggles linking before saving.
+    if (values['panel_independent'] == 1 &&
+        confirmed['panel_independent'] == 0 &&
+        secondControls.every((key) => draft[key] == confirmed[key])) {
+      draft.addAll(copyFirstPanel);
+    }
+    draft.addAll(values);
+  }
+
   // The firmware returns active values, so an inherited preview has no
   // known saved baseline until the device acknowledges Save or Revert.
   bool get inheritedPreview =>
       firmware.livePanel && confirmed['panel_preview'] == true;
   bool get calibrationDirty =>
-      inheritedPreview || changed.any(panelControls.containsKey);
+      inheritedPreview || changed.any(calibrationKeys.contains);
   bool get dirty => inheritedPreview || changed.isNotEmpty;
 
   void acceptCalibration(Settings actual) {
     if (actual['panel_preview'] != false ||
+        (firmware.dualCalibration &&
+            !FirmwareSettings(file, actual).dualCalibration) ||
         !firmware.calibrationValues.keys.every((k) => actual[k] is int)) {
       throw const FormatException('Panel calibration unconfirmed');
     }
     for (final key in draft.keys.toList()) {
       if (actual.containsKey(key) &&
-          (panelControls.containsKey(key) || firmware.readOnly(key))) {
+          (calibrationKeys.contains(key) || firmware.readOnly(key))) {
         confirmed[key] = draft[key] = actual[key];
       }
     }
@@ -203,6 +227,9 @@ class ConfigFile {
   void discard() => draft.addAll(confirmed);
 
   Future<void> save({Future<Settings> Function(String)? verify}) async {
+    if (!firmware.validRange) {
+      throw const FormatException('Invalid panel universe range');
+    }
     final snapshot = Map<String, dynamic>.of(draft);
     // Every live preview is relative to flash, including previews opened
     // by a different controller. Persist the complete active calibration.
@@ -213,7 +240,7 @@ class ConfigFile {
             draft[key] == confirmed[key] &&
             !(firmware.livePanel &&
                 calibrationDirty &&
-                panelControls.containsKey(key)),
+                calibrationKeys.contains(key)),
       );
     }
     await write(file, payload);
@@ -224,8 +251,14 @@ class ConfigFile {
 
     // A successful POST can still mean the firmware ignored a value.
     final actual = await verify(file);
+    if (firmware.panelLayout &&
+        payload.keys.any((key) => actual[key] != payload[key])) {
+      throw const FormatException('Panel layout not confirmed');
+    }
     if (firmware.livePanel &&
         (actual['panel_preview'] != false ||
+            (firmware.dualCalibration &&
+                !FirmwareSettings(file, actual).dualCalibration) ||
             firmware.calibrationValues.keys.any(
               (key) => actual[key] != snapshot[key],
             ))) {

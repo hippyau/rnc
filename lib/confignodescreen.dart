@@ -8,6 +8,7 @@ import 'config_file.dart';
 import 'nodes.dart';
 import 'panel_calibration.dart';
 import 'panel_pattern.dart';
+import 'panel_layout.dart';
 import 'firmware_settings.dart';
 import 'setting_options.dart';
 import 'section_profile.dart';
@@ -62,6 +63,8 @@ class ConfigScreenState extends State<ConfigScreen> {
   ConfigFile? current;
   String? error;
   bool saving = false;
+  String? _layoutPattern;
+  bool _layoutMatching = false;
   bool _patternBusy = false;
   bool _patternUnconfirmed = false;
   bool get busy => saving || _patternBusy;
@@ -136,7 +139,7 @@ class ConfigScreenState extends State<ConfigScreen> {
   }
 
   void updateCalibration(ConfigFile data, Settings values) {
-    setState(() => data.draft.addAll(values));
+    setState(() => data.updateCalibration(values));
     if (!data.firmware.livePanel) return;
     schedulePreview(data);
   }
@@ -193,13 +196,21 @@ class ConfigScreenState extends State<ConfigScreen> {
       await stopPreview();
       if (pending) await sendPreview(data);
       if (name != null) await api.setPanelPattern(name);
-      final actual = await api.read(data.file);
+      final actual = await api.read('config/dmxnode');
       if (!mounted || current != data) return;
       if (actual['panel_pattern'] is! String) {
         throw const FormatException('Missing pattern');
       }
+      if (data.firmware.panelLayout) _layoutPattern = actual['panel_pattern'];
       // Refresh only output status. Keep calibration and unrelated drafts intact.
-      for (final key in ['panel_pattern', 'panel_state', 'panel_peak']) {
+      for (final key in [
+        'panel_pattern',
+        'panel_state',
+        'panel_peak',
+        'panel_bottom_peak',
+        'panel_refresh_count',
+        'panel_frame_count',
+      ]) {
         if (actual.containsKey(key) && data.draft.containsKey(key)) {
           data.confirmed[key] = data.draft[key] = actual[key];
         }
@@ -284,6 +295,27 @@ class ConfigScreenState extends State<ConfigScreen> {
       }
       final values = await api.read(selected);
       if (!mounted || request != generation) return;
+      _layoutPattern = null;
+      _layoutMatching = false;
+      if (FirmwareSettings(selected, values).panelLayout) {
+        updateLayoutReminder(values);
+        if (sections.containsKey('config/dmxnode')) {
+          try {
+            final status = await api.read('config/dmxnode');
+            if (!mounted || request != generation) return;
+            if (status['panel_pattern'] is String) {
+              _layoutPattern = status['panel_pattern'];
+              _layoutMatching = FirmwareSettings(
+                'config/dmxnode',
+                status,
+              ).dualCalibration;
+            }
+          } catch (_) {
+            // Layout remains usable on builds without pattern support.
+          }
+        }
+      }
+      if (!mounted || request != generation) return;
       setState(
         () => current = ConfigFile(
           selected,
@@ -298,6 +330,15 @@ class ConfigScreenState extends State<ConfigScreen> {
               'Could not read ${sections[selected] ?? "configuration"} from ${widget.ipaddress}.',
         );
       }
+    }
+  }
+
+  void updateLayoutReminder(Settings values) {
+    final label = sections['config/e131']!;
+    if (values['reboot_required'] == true) {
+      api.pendingReboot.add(label);
+    } else if (values['reboot_required'] == false) {
+      api.pendingReboot.remove(label);
     }
   }
 
@@ -347,8 +388,19 @@ class ConfigScreenState extends State<ConfigScreen> {
       for (final key in liveColours) {
         preview(key, data.confirmed[key]);
       }
-      if (reboot) api.pendingReboot.add(sections[data.file] ?? data.file);
-      if (mounted) notify(message);
+      if (data.firmware.panelLayout) {
+        updateLayoutReminder(data.confirmed);
+        if (mounted) {
+          notify(
+            data.confirmed['reboot_required'] == true
+                ? 'Layout saved. Reboot to change panel count.'
+                : 'Layout saved and applied.',
+          );
+        }
+      } else {
+        if (reboot) api.pendingReboot.add(sections[data.file] ?? data.file);
+        if (mounted) notify(message);
+      }
     } catch (_) {
       if (mounted) {
         if (data.firmware.livePanel) _previewFailed = true;
@@ -480,9 +532,10 @@ class ConfigScreenState extends State<ConfigScreen> {
     final current = data.draft[key];
     final form = GlobalKey<FormState>();
     final bounds = data.firmware.range(key);
-    final gamma = data.firmware.calibration && key == 'panel_gamma_tenths';
+    final gamma =
+        data.firmware.calibration && primaryKey(key) == 'panel_gamma_tenths';
     final label = data.firmware.calibration
-        ? panelControls[key] ?? prettyConfigText(key)
+        ? panelControls[primaryKey(key)] ?? prettyConfigText(key)
         : prettyConfigText(key);
     var input = gamma ? calibrationValue(key, current) : '$current';
     final result = await showDialog<String>(
@@ -546,7 +599,8 @@ class ConfigScreenState extends State<ConfigScreen> {
         : current is num
         ? num.parse(result)
         : result;
-    if (data.firmware.calibration && panelControls.containsKey(key)) {
+    if (data.firmware.calibration &&
+        panelControls.containsKey(primaryKey(key))) {
       updateCalibration(data, {key: value});
     } else {
       setState(() => data.draft[key] = value);
@@ -565,10 +619,11 @@ class ConfigScreenState extends State<ConfigScreen> {
       _ => prettyConfigText(key),
     };
     final choices = spec.panel && key == 'failsafe'
-        ? const {
+        ? {
             'hold': 'Hold last frame',
             'off': 'Blackout',
-            'on': 'White at panel brightness',
+            if (!data.draft.containsKey('panel_pattern'))
+              'on': 'White at panel brightness',
           }
         : optionsFor(selected, key);
     final bounds = spec.range(key);
@@ -770,8 +825,11 @@ class ConfigScreenState extends State<ConfigScreen> {
             'Row $i → ${spec.labelAt(i).isEmpty ? "Blank" : prettyConfigText(spec.labelAt(i))}',
       for (final key in data.changed)
         if (!spec.labels.contains(key))
-          if (spec.calibration && panelControls.containsKey(key))
-            '${panelControls[key]} ${calibrationValue(key, data.draft[key])}'
+          if (spec.dualCalibration && key == 'panel_independent')
+            spec.independent ? 'Adjust separately' : 'Both use panel 1'
+          else if (spec.calibration &&
+              panelControls.containsKey(primaryKey(key)))
+            '${spec.independent ? (secondControls.contains(key) ? "Panel 2 " : "Panel 1 ") : ""}${panelControls[primaryKey(key)]} ${calibrationValue(key, data.draft[key])}'
           else
             prettyConfigText(key),
     ].join(', ');
@@ -782,6 +840,9 @@ class ConfigScreenState extends State<ConfigScreen> {
       final value = data.draft[key];
       final (name, reading) = switch (key) {
         'panel_peak' => ('Peak', '$value / 255'),
+        'panel_bottom_peak' => ('Bottom half peak', '$value / 255'),
+        'panel_refresh_count' => ('Refresh count', '$value'),
+        'panel_frame_count' => ('Frame count', '$value'),
         'failsafe_timeout_ms' => (
           'Signal loss',
           value is num ? '${value / 1000} s' : '$value ms',
@@ -842,14 +903,23 @@ class ConfigScreenState extends State<ConfigScreen> {
   Widget settings(ConfigFile data) {
     final spec = data.firmware;
     final start = int.tryParse('${data.draft['start_universe']}');
+    final activeStart =
+        data.draft['active_start_universe'] ?? data.confirmed['start_universe'];
+    final rangeChanged =
+        spec.panelLayout &&
+        (spec.count != spec.activeCount || activeStart != start);
 
     final pattern = selected == 'config/dmxnode'
         ? data.draft['panel_pattern']
-        : null;
+        : _layoutPattern;
     final query = search?.toLowerCase().trim() ?? '';
     bool matches(String key) =>
-        '$key ${prettyConfigText(key)} ${spec.calibration && panelControls.containsKey(key) ? 'colour calibration rgb' : fieldGroup(selected, key)}'
+        '$key ${prettyConfigText(key)} ${spec.calibration && panelControls.containsKey(primaryKey(key)) ? 'colour calibration rgb' : fieldGroup(selected, key)}'
             .toLowerCase()
+            .contains(query);
+    final showPanels =
+        spec.panelLayout &&
+        'panel layout orientation rotation wiring first connected alignment seam grid ramps'
             .contains(query);
     final showLayout =
         spec.labels.isNotEmpty &&
@@ -867,14 +937,30 @@ class ConfigScreenState extends State<ConfigScreen> {
     final controls = [
       if (spec.calibration)
         for (final key in panelControls.keys)
-          if (data.draft.containsKey(key) && matches(key)) key,
+          if (data.draft.containsKey(key) &&
+              (matches(key) ||
+                  (spec.dualCalibration &&
+                      (matches(secondKey(key)) ||
+                          matches('panel_independent') ||
+                          'adjust separately panel 1 panel 2 matching'.contains(
+                            query,
+                          )))))
+            key,
     ];
     final rest = data.draft.keys
         .where(matches)
         .where(
           (key) =>
+              !(spec.panelLayout &&
+                  key != 'start_universe' &&
+                  (spec.readOnly(key) ||
+                      FirmwareSettings.layoutKeys.contains(key))) &&
               !(pattern is String && key == 'panel_pattern') &&
               !(spec.calibration && key == 'panel_preview') &&
+              !(selected == 'config/dmxnode' &&
+                  (key == 'panel_wiring' ||
+                      key == 'panel_independent' ||
+                      secondControls.contains(key))) &&
               !colours.contains(key) &&
               !spec.labels.contains(key) &&
               !controls.contains(key),
@@ -889,7 +975,14 @@ class ConfigScreenState extends State<ConfigScreen> {
       children: [
         if (pattern is String)
           PanelPattern(
+            matching: spec.dualCalibration || _layoutMatching,
             pattern: pattern,
+            align:
+                selected == 'config/dmxnode' &&
+                    sections.containsKey('config/e131') &&
+                    data.draft.containsKey('panel_refresh_count')
+                ? () => choose('config/e131')
+                : null,
             busy: busy,
             uncertain: _patternUnconfirmed,
             select: (name) => selectPattern(data, name),
@@ -902,6 +995,7 @@ class ConfigScreenState extends State<ConfigScreen> {
               padding: const EdgeInsets.only(top: 16, bottom: 24),
               children: [
                 if (!(pattern is String && 'test pattern'.contains(query)) &&
+                    !showPanels &&
                     !showLayout &&
                     colours.isEmpty &&
                     rest.isEmpty &&
@@ -911,6 +1005,13 @@ class ConfigScreenState extends State<ConfigScreen> {
                         ? 'No settings reported.'
                         : 'No matching settings in this section.',
                     style: const TextStyle(color: muted),
+                  ),
+                if (showPanels)
+                  PanelLayout(
+                    data: data,
+                    pattern: pattern,
+                    change: (v) => setState(() => data.draft.addAll(v)),
+                    test: (name) => selectPattern(data, name),
                   ),
                 if (showLayout) layoutRows(data),
                 if (controls.isNotEmpty) ...[
@@ -942,7 +1043,7 @@ class ConfigScreenState extends State<ConfigScreen> {
                     ],
                   ),
                   const SizedBox(height: 7),
-                  PanelCalibration(
+                  PanelCorrections(
                     data: data,
                     keys: controls,
                     change: (values) => updateCalibration(data, values),
@@ -968,14 +1069,30 @@ class ConfigScreenState extends State<ConfigScreen> {
                       style: TextStyle(color: muted),
                     ),
                   ),
-                if (query.isEmpty &&
+                if (rangeChanged && (query.isEmpty || !spec.validRange))
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      'Running sACN universes $activeStart–${activeStart + spec.activeCount - 1}',
+                      style: const TextStyle(color: muted),
+                    ),
+                  ),
+                if (!spec.validRange)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      'Choose a starting universe from 1 to ${64000 - spec.count} before saving.',
+                      style: const TextStyle(color: accent),
+                    ),
+                  )
+                else if (query.isEmpty &&
                     selected == 'config/e131' &&
                     start != null &&
                     spec.count > 0)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 16),
                     child: Text(
-                      'sACN universes $start–${start + spec.count - 1}  ·  ${spec.count} consecutive universes',
+                      '${rangeChanged ? 'Configured sACN' : 'sACN'} universes $start–${start + spec.count - 1}  ·  ${spec.count} consecutive universes',
                       style: const TextStyle(color: accent),
                     ),
                   ),
@@ -1100,7 +1217,9 @@ class ConfigScreenState extends State<ConfigScreen> {
                 ),
                 const SizedBox(width: 8),
                 FilledButton(
-                  onPressed: busy ? null : () => write(data),
+                  onPressed: busy || !spec.validRange
+                      ? null
+                      : () => write(data),
                   child: const Text('Save'),
                 ),
               ],

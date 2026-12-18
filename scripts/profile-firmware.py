@@ -20,8 +20,8 @@ tables = dict(remote='remoteconfig', display='displayudf', etc='ltcetc',
               dmxtlc59711='dmxled', dmxpca9685='pca9685dmx',
               oscclient='oscclient osc', oscserver='oscserver osc',
               showfile='showfile osc', dmxl6470='motor mode l6470 sparkfundmx')
-extra = dict(dmxnode='panel_pattern panel_preview panel_state panel_peak failsafe_timeout_ms',
-             e131='universe_count', dmxtlc59711='dmx_start_address',
+extra = dict(dmxnode='panel_wiring panel_pattern panel_preview panel_state panel_peak panel_bottom_peak panel_refresh_count panel_frame_count failsafe_timeout_ms',
+             e131='universe_count active_start_universe reboot_required', dmxtlc59711='dmx_start_address',
              dmxl6470='dmx_start_address dmx_slot_info',
              display='universe_port_a universe_port_b universe_port_c universe_port_d '
                      'destination_ip_port_a destination_ip_port_b destination_ip_port_c destination_ip_port_d')

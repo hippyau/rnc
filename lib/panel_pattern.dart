@@ -10,9 +10,13 @@ class PanelPattern extends StatelessWidget {
     required this.busy,
     required this.uncertain,
     required this.select,
+    this.align,
+    this.matching = false,
   });
 
+  final VoidCallback? align;
   final String pattern;
+  final bool matching;
   final bool busy;
   final bool uncertain;
   final ValueChanged<String?> select;
@@ -21,8 +25,12 @@ class PanelPattern extends StatelessWidget {
   Widget build(BuildContext context) {
     final active = pattern != 'off' || uncertain;
     final options = {
+      'off': panelPatterns['off']!,
+      if (matching) ...matchingPatterns,
       ...panelPatterns,
-      if (!panelPatterns.containsKey(pattern)) pattern: pattern,
+      if (!panelPatterns.containsKey(pattern) &&
+          !(matching && matchingPatterns.containsKey(pattern)))
+        pattern: matchingPatterns[pattern] ?? pattern,
     };
     final menu = DropdownButtonHideUnderline(
       child: DropdownButton<String>(
@@ -64,6 +72,11 @@ class PanelPattern extends StatelessWidget {
         ],
       ),
     );
+    final alignButton = TextButton.icon(
+      onPressed: busy ? null : align,
+      icon: const Icon(Icons.grid_view, size: 16),
+      label: const Text('Panel layout'),
+    );
     final resume = FilledButton.icon(
       onPressed: busy ? null : () => select('off'),
       icon: const Icon(Icons.keyboard_return, size: 17),
@@ -74,7 +87,7 @@ class PanelPattern extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
       child: LayoutBuilder(
         builder: (_, constraints) {
-          final narrow = constraints.maxWidth < 540;
+          final narrow = constraints.maxWidth < (align == null ? 540 : 660);
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -99,10 +112,17 @@ class PanelPattern extends StatelessWidget {
                       onPressed: () => select(null),
                       icon: const Icon(Icons.refresh),
                     ),
+                  if (!narrow && align != null) alignButton,
                   if (!narrow && active) ...[const SizedBox(width: 12), resume],
                 ],
               ),
-              if (narrow && active) resume,
+              if (narrow)
+                Wrap(
+                  children: [
+                    if (align != null) alignButton,
+                    if (active) resume,
+                  ],
+                ),
               if (uncertain)
                 const Text(
                   'Output unconfirmed. Refresh or return to sACN.',
@@ -176,6 +196,18 @@ class _PatternIcon extends CustomPainter {
           'green' => [Colors.green],
           'blue' => [Colors.blue],
           'bars' => bars,
+          'match' => [
+            const Color(0xff404040),
+            const Color(0xff808080),
+            const Color(0xffbfbfbf),
+            Colors.white,
+            Colors.red,
+            Colors.green,
+            Colors.blue,
+          ],
+          'grey25' => [const Color(0xff404040)],
+          'grey50' => [const Color(0xff808080)],
+          'grey75' => [const Color(0xffbfbfbf)],
           _ => [muted],
         };
         final width = size.width / colours.length;

@@ -15,7 +15,9 @@ const _tracks = {
 };
 
 String calibrationValue(String key, int value) =>
-    key == 'panel_gamma_tenths' ? (value / 10).toStringAsFixed(1) : '$value%';
+    primaryKey(key) == 'panel_gamma_tenths'
+    ? (value / 10).toStringAsFixed(1)
+    : '$value%';
 
 // Match RgbPanelDmx::SetCalibration, including its two rounding stages.
 Color panelSample(Settings values, int level) {
@@ -25,6 +27,98 @@ Color panelSample(Settings values, int level) {
   int channel(String name) =>
       curve * (values['panel_${name}_gain'] ?? 100) * brightness ~/ 10000;
   return Color.fromARGB(255, channel('red'), channel('green'), channel('blue'));
+}
+
+class PanelCorrections extends StatelessWidget {
+  const PanelCorrections({
+    super.key,
+    required this.data,
+    required this.keys,
+    required this.change,
+    required this.edit,
+  });
+  final ConfigFile data;
+  final List<String> keys;
+  final ValueChanged<Settings> change;
+  final ValueChanged<String> edit;
+
+  @override
+  Widget build(BuildContext context) {
+    final first = PanelCalibration(
+      data: data,
+      keys: keys,
+      change: change,
+      edit: edit,
+    );
+    if (!data.firmware.dualCalibration) return first;
+    final separate = data.firmware.independent;
+    final wiring = data.draft['panel_wiring'];
+    String title(int index) {
+      final name = 'Panel ${index + 1}';
+      if (wiring is! int) return name;
+      final positions = (wiring & 8) != 0
+          ? ['Left', 'Right']
+          : ['Top', 'Bottom'];
+      return '$name · ${positions[index ^ (wiring & 1)]}';
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Wrap(
+          spacing: 12,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            TextButton.icon(
+              onPressed: () => change({'panel_independent': separate ? 0 : 1}),
+              icon: Icon(
+                separate ? Icons.check_box : Icons.check_box_outline_blank,
+                size: 18,
+              ),
+              label: const Text('Adjust separately'),
+            ),
+            Text(
+              separate
+                  ? 'Panel 1 connects to the controller.'
+                  : 'Both panels use panel 1 settings.',
+              style: caption,
+            ),
+          ],
+        ),
+        if (separate)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Text(title(0)),
+          ),
+        first,
+        if (separate) ...[
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(title(1)),
+              TextButton.icon(
+                icon: const Icon(Icons.content_copy, size: 16),
+                onPressed:
+                    secondControls.any(
+                      (k) => data.draft[k] != data.draft[primaryKey(k)],
+                    )
+                    ? () => change(data.copyFirstPanel)
+                    : null,
+                label: const Text('Copy panel 1'),
+              ),
+            ],
+          ),
+          PanelCalibration(
+            data: data,
+            keys: keys.map(secondKey).toList(),
+            change: change,
+            edit: edit,
+          ),
+        ],
+      ],
+    );
+  }
 }
 
 class PanelCalibration extends StatelessWidget {
@@ -41,7 +135,7 @@ class PanelCalibration extends StatelessWidget {
   final ValueChanged<String> edit;
 
   Widget control(String key) {
-    final label = panelControls[key]!;
+    final label = panelControls[primaryKey(key)]!;
     final value = data.draft[key] as int;
     final saved = data.confirmed[key] as int;
     final (low, high) = data.firmware.range(key)!;
@@ -64,7 +158,7 @@ class PanelCalibration extends StatelessWidget {
               min: low.toDouble(),
               max: high.toDouble(),
               divisions: high - low,
-              activeColor: _tracks[key],
+              activeColor: _tracks[primaryKey(key)],
               label: text,
               semanticFormatterCallback: (v) =>
                   calibrationValue(key, v.round()),
@@ -108,11 +202,15 @@ class PanelCalibration extends StatelessWidget {
     );
   }
 
+  Settings profile(Settings values) => secondControls.contains(keys.first)
+      ? {for (final key in panelControls.keys) key: values[secondKey(key)]}
+      : values;
+
   Widget preview() {
-    final saved = [
-      for (int i = 0; i <= 255; i++) panelSample(data.confirmed, i),
-    ];
-    final draft = [for (int i = 0; i <= 255; i++) panelSample(data.draft, i)];
+    final initial = profile(data.confirmed);
+    final current = profile(data.draft);
+    final saved = [for (int i = 0; i <= 255; i++) panelSample(initial, i)];
+    final draft = [for (int i = 0; i <= 255; i++) panelSample(current, i)];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -120,7 +218,7 @@ class PanelCalibration extends StatelessWidget {
         const SizedBox(height: 8),
         CustomPaint(
           size: const Size(double.infinity, 86),
-          painter: _Response(draft, data.draft),
+          painter: _Response(draft, current),
         ),
         const SizedBox(height: 8),
         for (final (title, colours) in [
@@ -157,7 +255,8 @@ class PanelCalibration extends StatelessWidget {
   Widget build(BuildContext context) {
     final neutral = <String, int>{
       for (final k in keys)
-        if (k != 'panel_brightness') k: k == 'panel_gamma_tenths' ? 10 : 100,
+        if (primaryKey(k) != 'panel_brightness')
+          k: primaryKey(k) == 'panel_gamma_tenths' ? 10 : 100,
     };
     final sliders = Column(children: [for (final k in keys) control(k)]);
     return ColoredBox(
@@ -251,7 +350,7 @@ class _Response extends CustomPainter {
     ]) {
       final peak = (values[key] ?? 100).toDouble();
       final previous = lines[peak]?.colour;
-      final colour = _tracks[key]!;
+      final colour = _tracks[primaryKey(key)]!;
       lines[peak] = (
         colour: previous == null
             ? colour

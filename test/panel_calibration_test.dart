@@ -74,7 +74,109 @@ void adjust(WidgetTester t, String key, double value) {
   t.widget<Slider>(find.byKey(ValueKey(key))).onChanged!(value);
 }
 
+const dual = {
+  ...defaults,
+  'panel_wiring': 8,
+  'panel_independent': 0,
+  'panel2_brightness': 75,
+  'panel2_gamma_tenths': 10,
+  'panel2_red_gain': 100,
+  'panel2_green_gain': 100,
+  'panel2_blue_gain': 100,
+};
+
 void main() {
+  testWidgets('separate corrections follow chain order and preview together', (
+    t,
+  ) async {
+    await t.binding.setSurfaceSize(const Size(1200, 1100));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final panel = _Panel()
+      ..saved = {...dual}
+      ..pattern = 'off';
+    await _open(t, panel);
+    expect(find.byKey(const ValueKey('panel2_gamma_tenths')), findsNothing);
+    await t.tap(find.byKey(const ValueKey('panel-pattern')));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Panel matching · Grey + RGB').last);
+    await t.pumpAndSettle();
+    expect(panel.actions, ['match']);
+    adjust(t, 'panel_red_gain', 81);
+    await t.pumpAndSettle();
+    await t.tap(find.text('Adjust separately'));
+    await t.pumpAndSettle();
+    expect(find.text('Panel 1 · Left'), findsOneWidget);
+    expect(find.text('Panel 2 · Right'), findsOneWidget);
+    expect(panel.active['panel2_red_gain'], 81);
+    await t.tap(find.byKey(const ValueKey('edit-panel2_gamma_tenths')));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(TextFormField), '2.1');
+    await t.tap(find.text('Set'));
+    await t.pumpAndSettle();
+    expect(panel.active['panel2_gamma_tenths'], 21);
+    expect(panel.active['panel_gamma_tenths'], 10);
+    await t.tap(find.text('Copy panel 1'));
+    await t.pumpAndSettle();
+    expect(panel.active['panel2_gamma_tenths'], 10);
+    adjust(t, 'panel2_brightness', 60);
+    await t.pumpAndSettle();
+    final expected = {
+      ...dual,
+      'panel_independent': 1,
+      'panel_red_gain': 81,
+      'panel2_red_gain': 81,
+      'panel2_brightness': 60,
+    }..remove('panel_wiring');
+    expect(panel.active, expected);
+    await t.tap(find.text('Save'));
+    await t.pumpAndSettle();
+    expect(panel.writes.single, expected);
+    expect(find.text('Save'), findsNothing);
+    await t.tap(find.text('Adjust separately'));
+    await t.pumpAndSettle();
+    expect(panel.active, {
+      ...defaults,
+      'panel_red_gain': 81,
+      'panel_independent': 0,
+    });
+    await t.tap(find.text('Revert'));
+    await t.pumpAndSettle();
+    expect(panel.active, isEmpty);
+    expect(find.text('Panel 2 · Right'), findsOneWidget);
+    expect(panel.pattern, 'match');
+  });
+
+  test(
+    'relink omits inactive corrections and accepts mirrored readback',
+    () async {
+      final panel = _Panel()
+        ..saved = {...dual, 'panel_independent': 1, 'panel2_gamma_tenths': 24};
+      final file = ConfigFile(
+        'config/dmxnode',
+        await panel.read('config/dmxnode'),
+        panel.write,
+      );
+      file.updateCalibration({'panel2_gamma_tenths': 27});
+      file.updateCalibration({'panel_independent': 0});
+      await file.save(verify: (_) async => {...dual, 'panel_preview': false});
+      expect(panel.writes.single, {...defaults, 'panel_independent': 0});
+      expect(file.dirty, isFalse);
+      expect(file.draft['panel2_gamma_tenths'], 10);
+    },
+  );
+
+  test('an ignored panel 2 correction stays pending', () async {
+    final panel = _Panel()..saved = {...dual, 'panel_independent': 1};
+    final initial = await panel.read('config/dmxnode');
+    final file = ConfigFile('config/dmxnode', initial, panel.write);
+    file.updateCalibration({'panel2_gamma_tenths': 27});
+    await expectLater(
+      file.save(verify: (_) async => initial),
+      throwsFormatException,
+    );
+    expect(file.calibrationDirty, isTrue);
+  });
+
   testWidgets('patterns are live actions independent of calibration and Save', (
     t,
   ) async {

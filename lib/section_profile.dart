@@ -72,6 +72,9 @@ String fieldGroup(String path, String key) {
       }
       if (const {
         'panel_peak',
+        'panel_bottom_peak',
+        'panel_refresh_count',
+        'panel_frame_count',
         'panel_state',
         'failsafe_timeout_ms',
       }.contains(key)) {

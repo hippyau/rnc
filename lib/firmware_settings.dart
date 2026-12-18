@@ -27,12 +27,28 @@ const panelPatterns = {
   'sweep': 'Moving line',
 };
 
+const matchingPatterns = {
+  'match': 'Panel matching · Grey + RGB',
+  'grey25': '25% grey · Shadows',
+  'grey50': '50% grey · Midtones',
+  'grey75': '75% grey · Highlights',
+};
+
 const panelControls = {
   'panel_brightness': 'Brightness',
   'panel_gamma_tenths': 'Gamma',
   'panel_red_gain': 'Red gain',
   'panel_green_gain': 'Green gain',
   'panel_blue_gain': 'Blue gain',
+};
+
+String secondKey(String key) => key.replaceFirst('panel_', 'panel2_');
+String primaryKey(String key) => key.replaceFirst('panel2_', 'panel_');
+final secondControls = panelControls.keys.map(secondKey).toSet();
+final calibrationKeys = {
+  ...panelControls.keys,
+  'panel_independent',
+  ...secondControls,
 };
 
 class FirmwareSettings {
@@ -52,25 +68,63 @@ class FirmwareSettings {
 
   bool get livePanel => calibration && values['panel_preview'] is bool;
 
+  bool get dualCalibration =>
+      livePanel &&
+      values['panel_independent'] is int &&
+      const [0, 1].contains(values['panel_independent']) &&
+      panelControls.keys.every(
+        (key) => values[key] is int && values[secondKey(key)] is int,
+      );
+  bool get independent => dualCalibration && values['panel_independent'] == 1;
+
   Map<String, dynamic> get calibrationValues => {
     for (final key in panelControls.keys)
       if (values.containsKey(key)) key: values[key],
+    if (dualCalibration) 'panel_independent': values['panel_independent'],
+    if (independent)
+      for (final key in secondControls) key: values[key],
   };
 
   bool get network => file == 'config/network' || file == 'network.txt';
-  int get count => int.tryParse('${values['universe_count']}') ?? 0;
+  bool get panelLayout =>
+      file == 'config/e131' &&
+      const [1, 2].contains(values['panel_count']) &&
+      values['panel_count'] is int &&
+      values['panel_wiring'] is int &&
+      values['panel_wiring'] >= 0 &&
+      values['panel_wiring'] <= 15 &&
+      values['start_universe'] is int &&
+      const [13, 25].contains(values['universe_count']);
+  int get count =>
+      panelLayout ? (values['panel_count'] == 2 ? 25 : 13) : activeCount;
+  bool get validRange =>
+      !panelLayout ||
+      (values['start_universe'] >= 1 &&
+          values['start_universe'] <= 64000 - count);
+  int get activeCount => int.tryParse('${values['universe_count']}') ?? 0;
 
   bool readOnly(String key) => switch (file) {
     'version' => true,
     'config/network' => key == 'secondary_ip',
-    'config/e131' => key == 'universe_count',
-    'config/dmxnode' => const {
-      'panel_preview',
-      'panel_pattern',
-      'panel_peak',
-      'panel_state',
-      'failsafe_timeout_ms',
+    'config/e131' => const {
+      'universe_count',
+      'active_start_universe',
+      'reboot_required',
     }.contains(key),
+    'config/dmxnode' =>
+      key == 'panel_wiring' ||
+          (key == 'panel_independent' && !dualCalibration) ||
+          (secondControls.contains(key) && !independent) ||
+          const {
+            'panel_preview',
+            'panel_pattern',
+            'panel_peak',
+            'panel_bottom_peak',
+            'panel_refresh_count',
+            'panel_frame_count',
+            'panel_state',
+            'failsafe_timeout_ms',
+          }.contains(key),
     _ => false,
   };
 
@@ -104,18 +158,26 @@ class FirmwareSettings {
     if (next.isNotEmpty) move(next, row);
   }
 
-  Map<String, dynamic> payload() => {
-    for (final entry in values.entries)
-      if (!readOnly(entry.key))
-        entry.key:
-            file == 'config/display' &&
-                labels.contains(entry.key) &&
-                entry.value == ''
-            ? 0
-            : entry.value,
-  };
+  static const layoutKeys = {'panel_count', 'panel_wiring', 'start_universe'};
+
+  Map<String, dynamic> payload() => panelLayout
+      ? {for (final key in layoutKeys) key: values[key]}
+      : {
+          for (final entry in values.entries)
+            if (!readOnly(entry.key))
+              entry.key:
+                  file == 'config/display' &&
+                      labels.contains(entry.key) &&
+                      entry.value == ''
+                  ? 0
+                  : entry.value,
+        };
 
   ApplyMode mode(String key) {
+    if (panelLayout && layoutKeys.contains(key)) {
+      return count == activeCount ? ApplyMode.live : ApplyMode.reboot;
+    }
+
     if (file == 'ldisplay.txt' &&
         ltcColourChannels.containsKey(key) &&
         values[key] is String &&
@@ -193,7 +255,7 @@ class FirmwareSettings {
               'sleep_timeout',
             }.contains(key),
       'config/dmxnode' =>
-        panelControls.containsKey(key) ||
+        calibrationKeys.contains(key) ||
             const {
               'node_name',
               'failsafe',
@@ -237,6 +299,9 @@ class FirmwareSettings {
   }
 
   (int, int)? range(String key) {
+    if (file == 'config/dmxnode' && secondControls.contains(key)) {
+      key = primaryKey(key);
+    }
     final form = formRanges['$file/$key'];
     if (form != null) return form;
     if (file == 'config/dmxpixel' && key.startsWith('start_uni_port_')) {
