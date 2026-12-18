@@ -1,883 +1,1238 @@
 import 'dart:async';
 import 'dart:convert';
-import 'package:flutter_colorpicker/flutter_colorpicker.dart';
-import 'package:http/http.dart' as http;
-import 'package:flutter/material.dart';
 
-import 'package:prompt_dialog/prompt_dialog.dart';
+import 'package:material_ui/material_ui.dart';
 
+import 'colour_editor.dart';
+import 'config_file.dart';
 import 'nodes.dart';
+import 'panel_calibration.dart';
+import 'panel_pattern.dart';
+import 'firmware_settings.dart';
+import 'setting_options.dart';
+import 'section_profile.dart';
 import 'stringclean.dart';
+import 'style.dart';
 
-// configuration screen for a node
-class ConfigScreen extends StatefulWidget {
-  final String ipaddress;
-
-  const ConfigScreen({Key? key, required this.ipaddress}) : super(key: key);
-  @override
-  _ConfigScreenState createState() => _ConfigScreenState();
+// Only the read-only Version page expands nested build metadata.
+Settings _versionRows(Settings values) {
+  final build = values['build'];
+  if (build is! Settings || build.isEmpty) return values;
+  final rows = Map.of(values)..remove('build');
+  for (final entry in build.entries) {
+    final key = 'build_${entry.key}';
+    var value = entry.value;
+    if (entry.key == 'date' && value is String) {
+      // The firmware uses C's __DATE__, with a space-padded day.
+      final match = RegExp(r'^([A-Za-z]{3})\s+(\d{1,2}) (\d{4})$')
+          .firstMatch(value);
+      if (match != null) {
+        value = '${match[2]} ${match[1]} ${match[3]}';
+      }
+    }
+    rows[rows.containsKey(key) ? '$key (build)' : key] = value;
+  }
+  return rows;
 }
 
-class _ConfigScreenState extends State<ConfigScreen> {
-  // retrieve JSON from a node at ipaddress, looking for filename
-  // special treatment for /json/directory
-  // decodes it into the nodes.foundDevices[ipaddress].configData[filename] map.
-  String getJSONData(String ipaddress, String filename) {
-    var a = Uri.http(ipaddress, filename);
-    try {
-      var response = http.get(a, headers: {"Accept": "application/json"});
+class ConfigScreen extends StatefulWidget {
+  const ConfigScreen({
+    super.key,
+    required this.ipaddress,
+    this.api,
+    this.rgbPanel = false,
+  });
+  final String ipaddress;
+  final bool rgbPanel;
+  final ConfigApi? api;
 
-      response.then((value) {
-        //print(value.body);
+  @override
+  State<ConfigScreen> createState() => ConfigScreenState();
+}
 
-        this.setState(() {
-          var fileName = (filename.split('/').last);
-
-          Map<String, dynamic> decode = json.decode(value.body);
-          print("GET " + filename + ": " + decode.toString());
-
-          if (fileName.contains(".txt")) {
-            nodes.foundDevices[ipaddress].configData[filename] =
-                decode[fileName];
-          } else if (fileName.contains("directory")) {
-            nodes.foundDevices[ipaddress].configData[filename] =
-                decode["files"];
-          } else {
-            nodes.foundDevices[ipaddress].configData[filename] = decode;
-          }
-          nodes.foundDevices[widget.ipaddress].configChanged[filename] = false;
-        });
-      });
-    } catch (e) {
-      print("Error fetching $filename from $ipaddress : $e");
-      return "Error!";
-    }
-    return "Success!";
+class ConfigScreenState extends State<ConfigScreen> {
+  late final api = widget.api ?? nodes.apiFor(widget.ipaddress);
+  final sections = <String, String>{};
+  String selected = '';
+  String? search;
+  void choose(String path) {
+    if (path != selected) load(path);
   }
 
-  // post a JSON file
-  // save the memory of the edited txt file back to the device
-  Future<http.Response> _setJSONData(String ipaddress, String filename) async {
-    var fileName = (filename.split('/').last);
-
-    var postbody = "{\"$fileName\": " +
-        jsonEncode(nodes.foundDevices[ipaddress].configData[filename]) +
-        "}";
-
-    String addr = "http://" + ipaddress + "/json";
-    print("Post to '$addr': " + postbody);
-
-    var res;
-    res = await http.post(
-      Uri.parse(addr),
-      headers: <String, String>{
-        'Content-Type': 'application/json',
-      },
-      body: postbody,
-    );
-    print("Post Return: " + res.body);
-    if (!res.body.contains("OK")) {
-      // failed
-      print("Post Failed!");
-    }
-    return res;
-  }
+  ConfigFile? current;
+  String? error;
+  bool saving = false;
+  bool _patternBusy = false;
+  bool _patternUnconfirmed = false;
+  bool get busy => saving || _patternBusy;
+  int generation = 0;
 
   @override
   void initState() {
-    // attempt to get the directory json file for the device
-    this.getJSONData(widget.ipaddress, "/json/directory");
     super.initState();
+    load();
   }
 
-  // store the changed setting in memory
-  void _setNewValue(String filename, String setting, String value) {
-    print("set new value: Setting $setting = $value in $filename");
-    nodes.foundDevices[widget.ipaddress].configChanged[filename] = true;
-    // import for JSON formating, parse text to numbers if they are numeric
-    if (isNumeric(value)) {
-      if (value.contains(".")) {
-        nodes.foundDevices[widget.ipaddress].configData[filename][setting] =
-            double.parse(value);
-      } else {
-        nodes.foundDevices[widget.ipaddress].configData[filename][setting] =
-            int.parse(value);
-      }
-    } else
-      nodes.foundDevices[widget.ipaddress].configData[filename][setting] =
-          value;
-
-    setState(() {}); // refresh the display
+  Future<bool> canLeave() async {
+    if (busy) return false;
+    if (current?.firmware.livePanel == true &&
+        !current!.calibrationDirty &&
+        (_panelTimer != null || _panelRequest != null)) {
+      if (!await revertCalibration(current!) || !mounted) return false;
+    }
+    if (current?.dirty != true) return true;
+    final leave =
+        await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Discard unsaved settings?'),
+            content: const Text(
+              'All unsaved edits in this section will be lost.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Keep editing'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('Discard'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+    if (!leave || !mounted) return false;
+    return discard(current!);
   }
 
-  // return an editable list of all the available settings in the
-  // given configuration filename
-  List<Widget> configList(BuildContext context, String filename) {
-    List<Widget> wlist = [];
-
-    var configMap = nodes.foundDevices[widget.ipaddress].configData[filename];
-    //configMap.forEach((k, v) => print('$k : $v'));
-
-    configMap?.forEach((k, v) {
-      // decide what tile to add, based on the field type (k)
-      var res;
-
-      // boolean "switch"
-      if (k.contains("use_") ||
-          k.contains("disable_") ||
-          k.contains("enable") ||
-          ((k.contains("auto_start") || k.contains("show_systime")) &&
-              filename.contains("ltc"))) {
-        wlist.add(ListTile(
-          title: Text(prettyConfigText(k)),
-          trailing: Switch(
-            value: (v != 0),
-            onChanged: (value) {
-              setState(() {
-                if (value) {
-                  _setNewValue(filename, k, "1");
-                } else {
-                  _setNewValue(filename, k, "0");
-                }
-              });
-            },
-          ),
-        ));
-      }
-
-      // Colour picker
-      else if (k.contains("colour")) {
-        final Color hcolor = HexColor.fromHex(v.toString());
-        var outclr = null;
-        wlist.add(ListTile(
-            title: Text(prettyConfigText(k)),
-            subtitle: Text("$v"),
-            trailing: Padding(
-                padding: EdgeInsets.all(24.0),
-                child: DecoratedBox(
-                    decoration: BoxDecoration(
-                  // shape: BoxShape.circle,
-                  border: Border.all(width: 16.0, color: hcolor),
-                ))),
-            onTap: () async {
-              res = await showDialog(
-                context: context,
-                builder: (BuildContext context) {
-                  return AlertDialog(
-                    titlePadding: const EdgeInsets.all(0.0),
-                    contentPadding: const EdgeInsets.all(0.0),
-                    content: SingleChildScrollView(
-                      child: ColorPicker(
-                        pickerColor: hcolor,
-                        onColorChanged: (changeColor) {
-                          outclr = changeColor.toHex();
-                        },
-                        colorPickerWidth: 300.0,
-                        pickerAreaHeightPercent: 0.7,
-                        enableAlpha: false,
-                        displayThumbColor: true,
-                        showLabel: true,
-                        paletteType: PaletteType.hsv,
-                        pickerAreaBorderRadius: const BorderRadius.only(
-                          topLeft: const Radius.circular(2.0),
-                          topRight: const Radius.circular(2.0),
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              );
-
-              if (outclr != null) {
-                var newString = outclr.substring(outclr.length - 6);
-                _setNewValue(filename, k, newString);
-                nodes.foundDevices[widget.ipaddress].configChanged[filename] =
-                    true;
-                this.setState(() {});
-              }
-            }));
-      }
-
-      // direction selection
-      else if (k.contains("direction")) {
-        String _srcname = v;
-
-        wlist.add(ListTile(
-            title: Text(prettyConfigText(k)),
-            subtitle: Text("$v"),
-            trailing: PopupMenuButton(
-              icon: Icon(Icons.alt_route),
-              iconSize: 28,
-              color: Colors.black,
-              onSelected: (value) {
-                setState(() {
-                  if (value != null &&
-                      value != v &&
-                      value.runtimeType == String) {
-                    _setNewValue(filename, k, value.toString());
-                  }
-                });
-              },
-              itemBuilder: (_) => [
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'disabled',
-                  value: 'disabled',
-                  child: new Text('Disabled'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'input',
-                  value: 'input',
-                  child: new Text('Input'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'output',
-                  value: 'output',
-                  child: new Text('Output'),
-                )
-              ],
-            )));
-        if (_srcname != v) {
-          _setNewValue(filename, k, _srcname);
-        }
-      }
-
-// failsafe selection
-      else if (k.contains("failsafe")) {
-        String _srcname = v;
-
-        wlist.add(ListTile(
-            title: Text(prettyConfigText(k)),
-            subtitle: Text("$v"),
-            trailing: PopupMenuButton(
-              icon: Icon(Icons.safety_check),
-              iconSize: 28,
-              color: Colors.black,
-              onSelected: (value) {
-                setState(() {
-                  if (value != null &&
-                      value != v &&
-                      value.runtimeType == String) {
-                    _setNewValue(filename, k, value.toString());
-                  }
-                });
-              },
-              itemBuilder: (_) => [
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'hold',
-                  value: 'hold',
-                  child: new Text('Hold'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'off',
-                  value: 'off',
-                  child: new Text('Off'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'on',
-                  value: 'on',
-                  child: new Text('On'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'playback',
-                  value: 'playback',
-                  child: new Text('Playback'),
-                )
-              ],
-            )));
-        if (_srcname != v) {
-          _setNewValue(filename, k, _srcname);
-        }
-      }
-
-      // ArtNet4 protocol selection
-      else if (k.contains("protocol") && filename.contains("artnet")) {
-        String direction = v;
-        wlist.add(ListTile(
-            title: Text(prettyConfigText(k)),
-            subtitle: Text(prettyConfigText(v)),
-            trailing: Switch(
-                value: (direction.contains("artnet")),
-                onChanged: (value) {
-                  this.setState(() {
-                    if (value == false) {
-                      _setNewValue(filename, k, "sacn");
-                    } else {
-                      _setNewValue(filename, k, "artnet");
-                    }
-                  });
-                })));
-      }
-
-      // LTC source selection
-      else if (k.contains("source") && filename.contains("ltc")) {
-        String _srcname = v;
-
-        wlist.add(ListTile(
-            title: Text(prettyConfigText(k)),
-            subtitle: Text("$v"),
-            trailing: PopupMenuButton(
-              icon: Icon(Icons.lock_clock),
-              iconSize: 28,
-              color: Colors.black,
-              onSelected: (value) {
-                setState(() {
-                  if (value != null &&
-                      value != v &&
-                      value.runtimeType == String) {
-                    _setNewValue(filename, k, value.toString());
-                  }
-                });
-              },
-              itemBuilder: (_) => [
-                ///  ltc, midi, artnet, tcnet, internal, rtp-midi, systime
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'ltc',
-                  value: 'ltc',
-                  child: new Text('LTC'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'midi',
-                  value: 'midi',
-                  child: new Text('MIDI'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'artnet',
-                  value: 'artnet',
-                  child: new Text('Art-Net'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'rtp-midi',
-                  value: 'rtp-midi',
-                  child: new Text('RTP-MIDI'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'tcnet',
-                  value: 'tcnet',
-                  child: new Text('TC-Net'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'internal',
-                  value: 'internal',
-                  child: new Text('Internal Generator'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'systime',
-                  value: 'systime',
-                  child: new Text('System Time'),
-                ),
-              ],
-            )));
-        if (_srcname != v) {
-          _setNewValue(filename, k, _srcname);
-        }
-      }
-
-      // GPS module selection
-      else if (k.contains("module") && filename.contains("gps")) {
-        String _srcname = v;
-
-        wlist.add(ListTile(
-            title: Text(prettyConfigText(k)),
-            subtitle: Text("$v"),
-            trailing: PopupMenuButton(
-              icon: Icon(Icons.gps_fixed),
-              iconSize: 28,
-              color: Colors.black,
-              onSelected: (value) {
-                setState(() {
-                  if (value != null &&
-                      value != v &&
-                      value.runtimeType == String) {
-                    _setNewValue(filename, k, value.toString());
-                  }
-                });
-              },
-              itemBuilder: (_) => [
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'Undefined',
-                  value: 'Undefined',
-                  child: new Text('None'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'ATGM336H',
-                  value: 'ATGM336H',
-                  child: new Text('ATGM336H'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'ublox-NEO7',
-                  value: 'ublox-NEO7',
-                  child: new Text('ublox-NEO7'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'MTK3339',
-                  value: 'MTK3339',
-                  child: new Text('MTK3339'),
-                ),
-              ],
-            )));
-        if (_srcname != v) {
-          _setNewValue(filename, k, _srcname);
-        }
-      }
-
-      // Colon Blink Modes
-      else if (k.contains("colon_blink") && filename.contains("display")) {
-        String _srcname = v;
-
-        wlist.add(ListTile(
-            title: Text(prettyConfigText(k)),
-            subtitle: Text(prettyConfigText(v)),
-            trailing: PopupMenuButton(
-              icon: Icon(Icons.signal_cellular_4_bar_sharp),
-              iconSize: 28,
-              color: Colors.black,
-              onSelected: (value) {
-                setState(() {
-                  if (value != null &&
-                      value != v &&
-                      value.runtimeType == String) {
-                    _setNewValue(filename, k, value.toString());
-                  }
-                });
-              },
-              itemBuilder: (_) => [
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'off',
-                  value: 'off',
-                  child: new Text('Solid'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'down',
-                  value: 'down',
-                  child: new Text('Fade down'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'up',
-                  value: 'up',
-                  child: new Text('Fade up'),
-                ),
-              ],
-            )));
-        if (_srcname != v) {
-          _setNewValue(filename, k, _srcname);
-        }
-      }
-
-      // max7219 type
-      else if (k.contains("max7219_type") && filename.contains("display")) {
-        String _srcname = v;
-
-        wlist.add(ListTile(
-            title: Text(prettyConfigText(k)),
-            subtitle: Text(prettyConfigText(v)),
-            trailing: PopupMenuButton(
-              icon: Icon(Icons.settings_display),
-              iconSize: 28,
-              color: Colors.black,
-              onSelected: (value) {
-                setState(() {
-                  if (value != null &&
-                      value != v &&
-                      value.runtimeType == String) {
-                    _setNewValue(filename, k, value.toString());
-                  }
-                });
-              },
-              itemBuilder: (_) => [
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'matrix',
-                  value: 'matrix',
-                  child: new Text('Matrix'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == '7segment',
-                  value: '7segment',
-                  child: new Text('7 Segment'),
-                ),
-              ],
-            )));
-        if (_srcname != v) {
-          _setNewValue(filename, k, _srcname);
-        }
-      }
-
-      // ws28xx type
-      else if (k.contains("ws28xx_type") && filename.contains("display")) {
-        String _srcname = v;
-
-        wlist.add(ListTile(
-            title: Text(prettyConfigText(k)),
-            subtitle: Text(prettyConfigText(v)),
-            trailing: PopupMenuButton(
-              icon: Icon(Icons.settings_display),
-              iconSize: 28,
-              color: Colors.black,
-              onSelected: (value) {
-                setState(() {
-                  if (value != null &&
-                      value != v &&
-                      value.runtimeType == String) {
-                    _setNewValue(filename, k, value.toString());
-                  }
-                });
-              },
-              itemBuilder: (_) => [
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'matrix',
-                  value: 'matrix',
-                  child: new Text('Matrix'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == '7segment',
-                  value: '7segment',
-                  child: new Text('7 Segment'),
-                ),
-              ],
-            )));
-        if (_srcname != v) {
-          _setNewValue(filename, k, _srcname);
-        }
-      }
-
-      // LED type
-      else if (k.contains("led_type") && filename.contains("display")) {
-        String _srcname = v;
-
-        wlist.add(ListTile(
-            title: Text(prettyConfigText(k)),
-            subtitle: Text(v),
-            trailing: PopupMenuButton(
-              icon: Icon(Icons.settings_display),
-              iconSize: 28,
-              color: Colors.black,
-              onSelected: (value) {
-                setState(() {
-                  if (value != null &&
-                      value != v &&
-                      value.runtimeType == String) {
-                    _setNewValue(filename, k, value.toString());
-                  }
-                });
-              },
-              itemBuilder: (_) => [
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'WS2801',
-                  value: 'WS2801',
-                  child: new Text('WS2801'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'WS2811',
-                  value: 'WS2811',
-                  child: new Text('WS2811'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'WS2812',
-                  value: 'WS2812',
-                  child: new Text('WS2812'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'WS2812B',
-                  value: 'WS2812B',
-                  child: new Text('WS2811B'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'WS2813',
-                  value: 'WS2813',
-                  child: new Text('WS2813'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'WS2815',
-                  value: 'WS2815',
-                  child: new Text('WS2815'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'SK6812',
-                  value: 'SK6812',
-                  child: new Text('SK6812'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'SK6812W',
-                  value: 'SK6812W',
-                  child: new Text('SK6812W'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'SK9822',
-                  value: 'SK9822',
-                  child: new Text('SK9822'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'APA102',
-                  value: 'APA102',
-                  child: new Text('APA102'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'TLC59711',
-                  value: 'TLC59711',
-                  child: new Text('TLC59711'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'UCS1903',
-                  value: 'UCS1903',
-                  child: new Text('UCS1903'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'UCS2903',
-                  value: 'UCS2903',
-                  child: new Text('UCS2903'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'CS8812',
-                  value: 'CS8812',
-                  child: new Text('CS8812'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'P9813',
-                  value: 'P9813',
-                  child: new Text('P9813'),
-                )
-              ],
-            )));
-        if (_srcname != v) {
-          _setNewValue(filename, k, _srcname);
-        }
-      }
-
-      // LED RGB mapping
-      else if (k.contains("led_rgb_mapping") && filename.contains("display")) {
-        String _srcname = v;
-
-        wlist.add(ListTile(
-            title: Text(prettyConfigText(k)),
-            subtitle: Text(v),
-            trailing: PopupMenuButton(
-              icon: Icon(Icons.sort),
-              iconSize: 28,
-              color: Colors.black,
-              onSelected: (value) {
-                setState(() {
-                  if (value != null &&
-                      value != v &&
-                      value.runtimeType == String) {
-                    _setNewValue(filename, k, value.toString());
-                  }
-                });
-              },
-              // "RGB", "RBG", "GRB", "GBR", "BRG", "BGR"
-              itemBuilder: (_) => [
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'RGB',
-                  value: 'RGB',
-                  child: new Text('RGB'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'RBG',
-                  value: 'RBG',
-                  child: new Text('RBG'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'GRB',
-                  value: 'GRB',
-                  child: new Text('GRB'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'GBR',
-                  value: 'GBR',
-                  child: new Text('GBR'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'BRG',
-                  value: 'BRG',
-                  child: new Text('BRG'),
-                ),
-                new CheckedPopupMenuItem(
-                  checked: _srcname == 'BGR',
-                  value: 'BGR',
-                  child: new Text('BGR'),
-                ),
-              ],
-            )));
-        if (_srcname != v) {
-          _setNewValue(filename, k, _srcname);
-        }
-      }
-
-      // Intensity sliders
-      else if (k.contains("intensity")) {
-        var level = 1.0 * v.toInt(); //= v.toInt();
-        String strval = level.round().toString();
-        var minv = 0.0;
-        var maxv = 255.0;
-        if (k.contains("max7219")) {
-          maxv = 15;
-        }
-
-        wlist.add(ListTile(
-          title: Text(prettyConfigText(k)),
-          subtitle: Slider(
-            value: level,
-            min: minv,
-            max: maxv,
-//              divisions: 5,
-            label: strval,
-            onChanged: (double value) {
-              setState(() {
-                _setNewValue(filename, k, value.round().toString());
-              });
-            },
-          ),
-          trailing: Text("$v"),
-        ));
-      }
-
-      // Merge mode selection
-      else if (k.contains("merge_mode")) {
-        String direction = v;
-        wlist.add(ListTile(
-            title: Text(prettyConfigText(k)),
-            subtitle: Text(prettyConfigText(v)),
-            trailing: Switch(
-                value: (direction.contains("htp")),
-                onChanged: (value) {
-                  this.setState(() {
-                    if (value == false) {
-                      _setNewValue(filename, k, "ltp");
-                    } else {
-                      _setNewValue(filename, k, "htp");
-                    }
-                  });
-                })));
-      }
-      //
-      else {
-        // default response is to always ask for text edit
-        //
-        wlist.add(ListTile(
-            title: Text(prettyConfigText(k)),
-            subtitle: Text("$v"),
-            onTap: () async {
-              res = await prompt(
-                context,
-                title: Text(prettyConfigText(k)),
-                initialValue: v.toString(),
-                textOK: Text('Set'),
-                textCancel: Text('Cancel'),
-                hintText: k,
-                // keyboardType: TextInputType.number,
-                // TODO: Only numbers can be entered
-                validator: (String? value) {
-                  if (value == null || value.isEmpty) {
-                    return null; //'Please enter a value';
-                  }
-                  return value;
-                },
-                minLines: 1,
-                maxLines: 1,
-                autoFocus: true,
-                barrierDismissible: true,
-              );
-
-              if (res != null) {
-                _setNewValue(filename, k, res);
-                nodes.foundDevices[widget.ipaddress].configChanged[filename] =
-                    true;
-                this.setState(() {});
-              }
-            }));
+  // Serialise socket opens so a delayed preview cannot overtake an undo.
+  Future<void> _sending = Future.value();
+  void preview(String key, String hex) {
+    _sending = _sending.then((_) => api.previewColour(key, hex)).catchError((
+      Object e,
+    ) {
+      if (mounted) {
+        notify(
+          'Could not preview ${prettyConfigText(key)}. Check the display after saving.',
+        );
       }
     });
-
-    return wlist;
   }
 
-// should return a sve button or a "V" button
-  Widget _dropOrSave(String filename) {
-    if (filename.contains(".txt") &&
-        nodes.foundDevices[widget.ipaddress].configChanged[filename] == true) {
-      return TextButton(
-        child: Text("Save"),
-        onPressed: () {
-          print("Post $filename to the device...");
-          nodes.foundDevices[widget.ipaddress].configChanged[filename] = false;
+  List<String> changedColours(ConfigFile data) => data.changed
+      .where((key) => data.firmware.mode(key) == ApplyMode.preview)
+      .toList();
 
-          // SUBMIT THE CHANGES
-          _setJSONData(widget.ipaddress, filename);
+  Timer? _panelTimer;
+  Future<void>? _panelRequest;
+  bool _queued = false;
+  bool _previewFailed = false;
 
-          // Read back the configuration
-          //    getJSONData(widget.ipaddress, filename);
-          this.setState(() {});
-        },
-      );
-    } else {
-      return Icon(Icons.arrow_drop_down);
+  @override
+  void dispose() {
+    _panelTimer?.cancel();
+    super.dispose();
+  }
+
+  void updateCalibration(ConfigFile data, Settings values) {
+    setState(() => data.draft.addAll(values));
+    if (!data.firmware.livePanel) return;
+    schedulePreview(data);
+  }
+
+  // Coalesce drag events without overlapping requests on the single-
+  // connection firmware. Take the latest complete snapshot at send time.
+  void schedulePreview(ConfigFile data) {
+    _queued = true;
+    if (_panelTimer != null || _panelRequest != null) return;
+    _panelTimer = Timer(const Duration(milliseconds: 50), () async {
+      _panelTimer = null;
+      _queued = false;
+      final request = sendPreview(data);
+      _panelRequest = request;
+      await request;
+      _panelRequest = null;
+      if (mounted && current == data && !busy && _queued) {
+        schedulePreview(data);
+      }
+    });
+  }
+
+  Future<void> sendPreview(ConfigFile data) async {
+    var failed = false;
+    final restore = !data.calibrationDirty;
+    try {
+      await api.previewPanel(restore ? {} : data.firmware.calibrationValues);
+    } catch (_) {
+      failed = true;
+    }
+    if (mounted && current == data && !saving) {
+      setState(() {
+        _previewFailed = failed;
+        if (failed && restore && !_queued) {
+          data.confirmed['panel_preview'] = true;
+        }
+      });
     }
   }
 
-  List<Widget> _buildDirectoryList() {
-    List<Widget> llist = [];
+  Future<void> stopPreview() async {
+    _panelTimer?.cancel();
+    _panelTimer = null;
+    _queued = false;
+    await _panelRequest;
+  }
 
-    // read the node directory (locally cached)
-    Map? dirMap =
-        nodes.foundDevices[widget.ipaddress].configData["/json/directory"];
+  Future<void> selectPattern(ConfigFile data, String? name) async {
+    if (busy) return;
+    setState(() => _patternBusy = true);
+    try {
+      // Finish any calibration preview first. The node handles one request at a time.
+      final pending = _queued;
+      await stopPreview();
+      if (pending) await sendPreview(data);
+      if (name != null) await api.setPanelPattern(name);
+      final actual = await api.read(data.file);
+      if (!mounted || current != data) return;
+      if (actual['panel_pattern'] is! String) {
+        throw const FormatException('Missing pattern');
+      }
+      // Refresh only output status. Keep calibration and unrelated drafts intact.
+      for (final key in ['panel_pattern', 'panel_state', 'panel_peak']) {
+        if (actual.containsKey(key) && data.draft.containsKey(key)) {
+          data.confirmed[key] = data.draft[key] = actual[key];
+        }
+      }
+      _patternUnconfirmed = name != null && actual['panel_pattern'] != name;
+    } catch (_) {
+      _patternUnconfirmed = true;
+    } finally {
+      if (mounted) setState(() => _patternBusy = false);
+    }
+  }
 
-    // present a section for all directory entries... (if any)
-    dirMap?.forEach((k, v) {
-      llist.add(Card(
-        child: ExpansionTile(
-          title: Text(
-            //prettyConfigText(v),
-            v, // use the labels in the directory
-            style: TextStyle(fontSize: 16.0, fontWeight: FontWeight.w500),
+  Future<bool> revertCalibration(ConfigFile data) async {
+    if (busy) return false;
+    setState(() => saving = true);
+    try {
+      await stopPreview();
+      await api.previewPanel({});
+      data.acceptCalibration(await api.read(data.file));
+      _previewFailed = false;
+      return true;
+    } catch (_) {
+      // Even if a final slider undo matched the local baseline, the
+      // device may still be previewing. Keep Revert available.
+      data.confirmed['panel_preview'] = true;
+      _previewFailed = true;
+      if (mounted) {
+        notify('Could not confirm the saved calibration. Try Revert again.');
+      }
+      return false;
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
+  }
+
+  Future<bool> discard(ConfigFile data) async {
+    if (data.firmware.livePanel &&
+        (data.calibrationDirty ||
+            _panelTimer != null ||
+            _panelRequest != null) &&
+        !await revertCalibration(data)) {
+      return false;
+    }
+    if (!mounted) return false;
+
+    for (final key in changedColours(data)) {
+      preview(key, data.confirmed[key]);
+    }
+    setState(data.discard);
+    return true;
+  }
+
+  Future<void> load([String? file]) async {
+    if (!await canLeave() || !mounted) return;
+    final request = ++generation;
+    setState(() {
+      error = null;
+      _patternUnconfirmed = false;
+      search = null;
+      _previewFailed = false;
+      current = null;
+      if (file != null) selected = file;
+    });
+    try {
+      if (sections.isEmpty) {
+        final directory = await api.read('directory');
+        if (!mounted || request != generation) return;
+        sections.addAll(directory.cast<String, String>());
+        sections['version'] = 'Version';
+        if (widget.rgbPanel && sections.containsKey('config/dmxnode')) {
+          sections['config/dmxnode'] = 'Panel output';
+        }
+        selected = [
+          if (widget.rgbPanel) 'config/dmxnode',
+          'ldisplay.txt',
+          'config/ltcdisplays',
+          'config/rgbpanel',
+          'rgbpanel.txt',
+          'config/display',
+        ].firstWhere(sections.containsKey, orElse: () => sections.keys.first);
+        setState(() {});
+      }
+      final values = await api.read(selected);
+      if (!mounted || request != generation) return;
+      setState(
+        () => current = ConfigFile(
+          selected,
+          selected == 'version' ? _versionRows(values) : values,
+          api.write,
+        ),
+      );
+    } catch (e) {
+      if (mounted && request == generation) {
+        setState(
+          () => error =
+              'Could not read ${sections[selected] ?? "configuration"} from ${widget.ipaddress}.',
+        );
+      }
+    }
+  }
+
+  String impact(ConfigFile data) {
+    final modes = data.changed.map(data.firmware.mode).toSet();
+    if (modes.contains(ApplyMode.reboot)) return 'Reboot after saving';
+    if (modes.contains(ApplyMode.unknown)) return 'Reboot requirement unknown';
+    if (data.firmware.livePanel && data.calibrationDirty) {
+      if (_previewFailed) return 'Preview unconfirmed';
+      return 'Save to keep calibration';
+    }
+    if (modes.contains(ApplyMode.preview)) return 'Live preview · Save to keep';
+    return 'Applies on save · No reboot';
+  }
+
+  Future<void> write(ConfigFile data) async {
+    if (busy) return;
+    final reboot = data.changed.any(
+      (k) => data.firmware.mode(k) == ApplyMode.reboot,
+    );
+    final liveColours = changedColours(data);
+    final message = reboot
+        ? 'Settings saved. Reboot to apply settings without live preview.'
+        : data.firmware.livePanel && data.calibrationDirty
+        ? 'Panel settings saved. No reboot needed.'
+        : liveColours.isNotEmpty
+        ? 'Display colours saved.'
+        : 'Settings saved. ${impact(data)}';
+    setState(() => saving = true);
+    try {
+      if (data.firmware.livePanel) await stopPreview();
+      final verify =
+          data.firmware.panel ||
+          data.firmware.calibration ||
+          data.file == 'config/display' ||
+          data.file == 'config/e131' && data.firmware.count > 0;
+      await data.save(verify: verify ? api.read : null);
+      if (data.dirty) {
+        if (mounted) {
+          notify(
+            'The node returned different settings. Review the remaining edits.',
+          );
+        }
+        return;
+      }
+      _previewFailed = false;
+      for (final key in liveColours) {
+        preview(key, data.confirmed[key]);
+      }
+      if (reboot) api.pendingReboot.add(sections[data.file] ?? data.file);
+      if (mounted) notify(message);
+    } catch (_) {
+      if (mounted) {
+        if (data.firmware.livePanel) _previewFailed = true;
+        notify('Save unconfirmed. Check the device before retrying.');
+      }
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
+  }
+
+  void notify(String message) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> editColour(ConfigFile data, String key) async {
+    final initial = data.draft[key] as String;
+    final live = data.firmware.mode(key) == ApplyMode.preview;
+    Timer? timer;
+    var lastSent = initial.toLowerCase();
+    var latest = lastSent;
+    void flush() {
+      if (latest == lastSent) return;
+      preview(key, latest);
+      lastSent = latest;
+    }
+
+    final hex = await showDialog<String>(
+      context: context,
+      builder: (_) => ColourEditor(
+        label: prettyConfigText(key),
+        initial: initial,
+        previewNote: switch (key) {
+          'colour_message' => 'Visible when a message is displayed.',
+          'colour_fps' || 'colour_info' || 'colour_source' =>
+            'RGB panel only. Visible when the field is redrawn.',
+          _ => null,
+        },
+        onPreview: !live
+            ? null
+            : (value) {
+                latest = value;
+                if (timer?.isActive != true) {
+                  timer = Timer(const Duration(milliseconds: 75), flush);
+                }
+              },
+      ),
+    );
+    timer?.cancel();
+    if (live) {
+      latest = (hex ?? initial).toLowerCase();
+      flush();
+    }
+    if (!mounted || hex == null) return;
+    final original = data.confirmed[key] as String;
+    setState(
+      () => data.draft[key] = hex.toLowerCase() == original.toLowerCase()
+          ? original
+          : hex,
+    );
+  }
+
+  Widget swatch(ConfigFile data, String key) {
+    final hex = data.draft[key] as String;
+    final original = data.confirmed[key] as String;
+    final name = prettyConfigText(key.replaceFirst(RegExp(r'^colou?r_'), ''));
+    return Material(
+      color: panel,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(3),
+        side: const BorderSide(color: edge),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(3),
+        onTap: () => editColour(data, key),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
+          child: Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: surface(
+                  color: HexColor.fromHex(hex),
+                  border: Colors.white24,
+                  radius: 2,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name,
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 3),
+                    Text('#${hex.toUpperCase()}', style: mono),
+                  ],
+                ),
+              ),
+              if (original != hex)
+                IconButton(
+                  tooltip: 'Undo $name to #${original.toUpperCase()}',
+                  onPressed: () {
+                    if (data.firmware.mode(key) == ApplyMode.preview) {
+                      preview(key, original);
+                    }
+                    setState(() => data.draft[key] = original);
+                  },
+                  icon: const Icon(Icons.undo, size: 19, color: accent),
+                )
+              else
+                const Padding(
+                  padding: EdgeInsets.all(8),
+                  child: Icon(Icons.edit_outlined, size: 16, color: muted),
+                ),
+            ],
           ),
-          children: configList(context, "/json/" + k),
-          trailing: _dropOrSave("/json/" + k),
-          onExpansionChanged: (value) {
-            if (value == true) {
-              getJSONData(widget.ipaddress, "/json/" + k);
-            }
+        ),
+      ),
+    );
+  }
+
+  Future<void> editValue(ConfigFile data, String key) async {
+    final current = data.draft[key];
+    final form = GlobalKey<FormState>();
+    final bounds = data.firmware.range(key);
+    final gamma = data.firmware.calibration && key == 'panel_gamma_tenths';
+    final label = data.firmware.calibration
+        ? panelControls[key] ?? prettyConfigText(key)
+        : prettyConfigText(key);
+    var input = gamma ? calibrationValue(key, current) : '$current';
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dialog) {
+        void submit() {
+          if (form.currentState!.validate()) Navigator.pop(dialog, input);
+        }
+
+        return AlertDialog(
+          title: Text(label),
+          content: Form(
+            key: form,
+            child: TextFormField(
+              autofocus: true,
+              initialValue: input,
+              keyboardType: gamma
+                  ? const TextInputType.numberWithOptions(decimal: true)
+                  : current is num
+                  ? TextInputType.number
+                  : TextInputType.text,
+              decoration: InputDecoration(
+                helperText: gamma
+                    ? '1.0 – 3.0 in steps of 0.1'
+                    : bounds == null
+                    ? null
+                    : '${bounds.$1} – ${bounds.$2}',
+                errorMaxLines: 2,
+              ),
+              validator: (value) {
+                if (gamma) {
+                  final number = double.tryParse(value ?? '');
+                  if (number == null ||
+                      !number.isFinite ||
+                      number < 1 ||
+                      number > 3 ||
+                      number * 10 != (number * 10).round()) {
+                    return 'Enter 1.0 to 3.0 in steps of 0.1.';
+                  }
+                  return null;
+                }
+                return data.firmware.validate(key, value ?? '');
+              },
+              onChanged: (value) => input = value,
+              onFieldSubmitted: (_) => submit(),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(onPressed: submit, child: const Text('Set')),
+          ],
+        );
+      },
+    );
+    if (!mounted || result == null) return;
+    final value = gamma
+        ? (double.parse(result) * 10).round()
+        : current is num
+        ? num.parse(result)
+        : result;
+    if (data.firmware.calibration && panelControls.containsKey(key)) {
+      updateCalibration(data, {key: value});
+    } else {
+      setState(() => data.draft[key] = value);
+    }
+  }
+
+  Widget field(ConfigFile data, String key) {
+    final v = data.draft[key];
+    final spec = data.firmware;
+    final label = switch ((selected, key)) {
+      ('config/dmxnode', 'panel_brightness') => 'Panel brightness (%)',
+      ('config/dmxnode', 'failsafe_timeout_ms') => 'Signal loss timeout (ms)',
+      ('config/dmxnode', 'panel_peak') => 'Panel peak (0–255)',
+      ('config/display', 'sleep_timeout') => 'Sleep after (min, 0 = never)',
+      ('config/network', 'use_static_ip') => 'Static IP (off uses DHCP)',
+      _ => prettyConfigText(key),
+    };
+    final choices = spec.panel && key == 'failsafe'
+        ? const {
+            'hold': 'Hold last frame',
+            'off': 'Blackout',
+            'on': 'White at panel brightness',
+          }
+        : optionsFor(selected, key);
+    final bounds = spec.range(key);
+    void change(dynamic value) => setState(() => data.draft[key] = value);
+    Widget editor;
+    if (spec.readOnly(key) || v is Map || v is List || v == null) {
+      editor = SelectableText(
+        v is Map || v is List ? jsonEncode(v) : '$v',
+        style: mono,
+      );
+    } else if (spec.toggle(key)) {
+      editor = Switch(
+        value: v == 1 || v == true || v == '1',
+        onChanged: (on) => change(
+          v is bool
+              ? on
+              : v is String
+              ? (on ? '1' : '0')
+              : (on ? 1 : 0),
+        ),
+      );
+    } else if (choices != null) {
+      editor = DropdownButtonHideUnderline(
+        child: DropdownButton<String>(
+          value: '$v',
+          isExpanded: true,
+          alignment: Alignment.centerRight,
+          items: [
+            for (final item in {
+              ...choices,
+              if (!choices.containsKey('$v')) '$v': '$v',
+            }.entries)
+              DropdownMenuItem(
+                value: item.key,
+                alignment: Alignment.centerRight,
+                child: Text(item.value, overflow: TextOverflow.ellipsis),
+              ),
+          ],
+          onChanged: (val) {
+            if (val != null) change(v is num ? num.tryParse(val) ?? val : val);
           },
         ),
-      ));
-    });
-
-// Every device has a version
-    llist.add(Card(
-      child: ExpansionTile(
-        title: Text(
-          prettyConfigText("Version"),
-          style: TextStyle(fontSize: 16.0, fontWeight: FontWeight.w500),
+      );
+    } else if (bounds != null &&
+        (key.endsWith('intensity') ||
+            key == 'panel_brightness' ||
+            key == 'global_brightness') &&
+        v is num) {
+      final (min, max) = bounds;
+      editor = Row(
+        children: [
+          Expanded(
+            child: Slider(
+              value: v.clamp(min, max).toDouble(),
+              min: min.toDouble(),
+              max: max.toDouble(),
+              divisions: max - min,
+              onChanged: (x) => change(x.round()),
+            ),
+          ),
+          SizedBox(
+            width: 32,
+            child: InkWell(
+              onTap: () => editValue(data, key),
+              child: Text('$v', textAlign: TextAlign.end, style: mono),
+            ),
+          ),
+        ],
+      );
+    } else {
+      editor = TextButton(
+        onPressed: () => editValue(data, key),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: Text(
+                v == '' ? 'Set value' : '$v',
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const SizedBox(width: 10),
+            const Icon(Icons.edit_outlined, size: 16),
+          ],
         ),
-        children: configList(context, "/json/version"),
-        trailing: _dropOrSave("/json/version"),
-        onExpansionChanged: (value) {
-          if (value == true) {
-            getJSONData(widget.ipaddress, "/json/version");
-          }
-        },
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 1),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 42),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                label,
+                style: TextStyle(
+                  color: data.confirmed[key] != v ? accent : null,
+                ),
+              ),
+            ),
+            Expanded(
+              child: Align(alignment: Alignment.centerRight, child: editor),
+            ),
+            if (data.confirmed[key] != v)
+              IconButton(
+                tooltip: 'Undo $label to ${data.confirmed[key]}',
+                icon: const Icon(Icons.undo, size: 18, color: accent),
+                onPressed: () => change(data.confirmed[key]),
+              )
+            else if (spec.readOnly(key) && selected != 'version')
+              const Tooltip(
+                message: 'Read only',
+                child: Padding(
+                  padding: EdgeInsets.only(left: 10),
+                  child: Icon(Icons.lock_outline, size: 15, color: muted),
+                ),
+              ),
+          ],
+        ),
       ),
-    ));
+    );
+  }
 
-    if (llist.isEmpty) llist.add(Text("Device not recognized."));
+  Widget layoutRows(ConfigFile data) {
+    final spec = data.firmware;
+    final previous = FirmwareSettings(data.file, data.confirmed);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('Status display', style: caption),
+        const SizedBox(height: 6),
+        const Text(
+          'Choose what each row shows. Selecting a label already in use swaps rows. Edit addresses in Network.',
+          style: TextStyle(color: muted),
+        ),
+        const SizedBox(height: 12),
+        Container(
+          decoration: surface(),
+          padding: const EdgeInsets.symmetric(horizontal: 18),
+          child: Column(
+            children: [
+              for (var i = 1; i <= 6; i++)
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Row $i',
+                        style: TextStyle(
+                          color: previous.labelAt(i) != spec.labelAt(i)
+                              ? accent
+                              : null,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      flex: 2,
+                      child: DropdownButtonHideUnderline(
+                        child: DropdownButton<String>(
+                          key: ValueKey('display-row-$i'),
+                          value: spec.labelAt(i),
+                          isExpanded: true,
+                          items: [
+                            for (final k in ['', ...spec.labels])
+                              DropdownMenuItem(
+                                value: k,
+                                child: Text(
+                                  k == '' ? 'Blank' : prettyConfigText(k),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                          onChanged: (k) {
+                            if (k != null) {
+                              setState(() => spec.assign(i, k, data.confirmed));
+                            }
+                          },
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 22),
+      ],
+    );
+  }
 
-    return llist;
+  String changeSummary(ConfigFile data) {
+    final spec = data.firmware;
+    final original = FirmwareSettings(data.file, data.confirmed);
+    return [
+      if (data.inheritedPreview) 'Unsaved panel calibration',
+      if (spec.labels.isNotEmpty)
+        for (var i = 1; i <= 6; i++)
+          if (spec.labelAt(i) != original.labelAt(i))
+            'Row $i → ${spec.labelAt(i).isEmpty ? "Blank" : prettyConfigText(spec.labelAt(i))}',
+      for (final key in data.changed)
+        if (!spec.labels.contains(key))
+          if (spec.calibration && panelControls.containsKey(key))
+            '${panelControls[key]} ${calibrationValue(key, data.draft[key])}'
+          else
+            prettyConfigText(key),
+    ].join(', ');
+  }
+
+  Widget panelStatus(ConfigFile data, List<String> keys) {
+    Widget metric(String key) {
+      final value = data.draft[key];
+      final (name, reading) = switch (key) {
+        'panel_peak' => ('Peak', '$value / 255'),
+        'failsafe_timeout_ms' => (
+          'Signal loss',
+          value is num ? '${value / 1000} s' : '$value ms',
+        ),
+        _ => (
+          data.draft.containsKey('panel_pattern') ? 'sACN state' : 'State',
+          normaliseName('$value'),
+        ),
+      };
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    name,
+                    style: const TextStyle(color: muted, fontSize: 13),
+                  ),
+                ),
+                const Tooltip(
+                  message: 'Read only',
+                  child: Icon(Icons.lock_outline, size: 14, color: muted),
+                ),
+              ],
+            ),
+            const SizedBox(height: 5),
+            Text(
+              reading,
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (_, box) {
+        final width = box.maxWidth < keys.length * 130
+            ? box.maxWidth
+            : (box.maxWidth - 10 * (keys.length - 1)) / keys.length;
+        return ColoredBox(
+          color: panel,
+          child: Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              for (final k in keys) SizedBox(width: width, child: metric(k)),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget settings(ConfigFile data) {
+    final spec = data.firmware;
+    final start = int.tryParse('${data.draft['start_universe']}');
+
+    final pattern = selected == 'config/dmxnode'
+        ? data.draft['panel_pattern']
+        : null;
+    final query = search?.toLowerCase().trim() ?? '';
+    bool matches(String key) =>
+        '$key ${prettyConfigText(key)} ${spec.calibration && panelControls.containsKey(key) ? 'colour calibration rgb' : fieldGroup(selected, key)}'
+            .toLowerCase()
+            .contains(query);
+    final showLayout =
+        spec.labels.isNotEmpty &&
+        ('status display row'.contains(query) || spec.labels.any(matches));
+    final colours = data.draft.keys
+        .where(matches)
+        .where(
+          (key) =>
+              !spec.readOnly(key) &&
+              RegExp('colou?r').hasMatch(key) &&
+              data.draft[key] is String &&
+              RegExp(r'^[a-fA-F0-9]{6}$').hasMatch(data.draft[key]),
+        )
+        .toList();
+    final controls = [
+      if (spec.calibration)
+        for (final key in panelControls.keys)
+          if (data.draft.containsKey(key) && matches(key)) key,
+    ];
+    final rest = data.draft.keys
+        .where(matches)
+        .where(
+          (key) =>
+              !(pattern is String && key == 'panel_pattern') &&
+              !(spec.calibration && key == 'panel_preview') &&
+              !colours.contains(key) &&
+              !spec.labels.contains(key) &&
+              !controls.contains(key),
+        )
+        .toList();
+    final groups = groupFields(selected, rest);
+    if (spec.calibration && groups.containsKey('Output & signal loss')) {
+      final failsafe = groups.remove('Output & signal loss')!;
+      (groups['Node & merging'] ??= []).insertAll(0, failsafe);
+    }
+    return Column(
+      children: [
+        if (pattern is String)
+          PanelPattern(
+            pattern: pattern,
+            busy: busy,
+            uncertain: _patternUnconfirmed,
+            select: (name) => selectPattern(data, name),
+          ),
+        Expanded(
+          child: AbsorbPointer(
+            absorbing: busy,
+            child: ListView(
+              key: ValueKey((selected, query)),
+              padding: const EdgeInsets.only(top: 16, bottom: 24),
+              children: [
+                if (!(pattern is String && 'test pattern'.contains(query)) &&
+                    !showLayout &&
+                    colours.isEmpty &&
+                    rest.isEmpty &&
+                    controls.isEmpty)
+                  Text(
+                    query.isEmpty
+                        ? 'No settings reported.'
+                        : 'No matching settings in this section.',
+                    style: const TextStyle(color: muted),
+                  ),
+                if (showLayout) layoutRows(data),
+                if (controls.isNotEmpty) ...[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          spec.livePanel
+                              ? 'Live calibration'
+                              : 'Colour calibration',
+                          style: caption,
+                        ),
+                      ),
+                      if (spec.livePanel && _previewFailed)
+                        TextButton(
+                          onPressed: saving
+                              ? null
+                              : () => schedulePreview(data),
+                          child: const Text('Retry preview'),
+                        ),
+                      if (spec.livePanel)
+                        TextButton.icon(
+                          icon: const Icon(Icons.restore, size: 16),
+                          onPressed: saving || !data.calibrationDirty
+                              ? null
+                              : () => revertCalibration(data),
+                          label: const Text('Revert'),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 7),
+                  PanelCalibration(
+                    data: data,
+                    keys: controls,
+                    change: (values) => updateCalibration(data, values),
+                    edit: (key) => editValue(data, key),
+                  ),
+                  const SizedBox(height: 16),
+                ],
+                if (spec.panel && !spec.calibration && query.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 16),
+                    child: Text(
+                      'Failsafe takes effect on signal loss or when the stream ends.',
+                      style: TextStyle(color: muted),
+                    ),
+                  ),
+                if (query.isEmpty &&
+                    selected == 'config/network' &&
+                    [false, 0, '0'].contains(data.draft['use_static_ip']))
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 16),
+                    child: Text(
+                      'DHCP supplies the current address, mask and gateway. Enable static IP to use manual values.',
+                      style: TextStyle(color: muted),
+                    ),
+                  ),
+                if (query.isEmpty &&
+                    selected == 'config/e131' &&
+                    start != null &&
+                    spec.count > 0)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 16),
+                    child: Text(
+                      'sACN universes $start–${start + spec.count - 1}  ·  ${spec.count} consecutive universes',
+                      style: const TextStyle(color: accent),
+                    ),
+                  ),
+                if (colours.isNotEmpty) ...[
+                  Wrap(
+                    spacing: 16,
+                    runSpacing: 5,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      const Text('Colours', style: caption),
+                      if (colours.any((k) => spec.mode(k) == ApplyMode.preview))
+                        const Text(
+                          'Live preview · Save to keep changes',
+                          style: TextStyle(color: muted, fontSize: 12),
+                        )
+                      else if (spec.mode(colours.first) == ApplyMode.reboot)
+                        const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.restart_alt, size: 16, color: muted),
+                            Text(
+                              ' Save and reboot to apply',
+                              style: TextStyle(color: muted, fontSize: 12),
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  LayoutBuilder(
+                    builder: (_, constraints) {
+                      final columns = (constraints.maxWidth / 218)
+                          .floor()
+                          .clamp(1, 3);
+                      return Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        children: [
+                          for (final k in colours)
+                            SizedBox(
+                              width:
+                                  (constraints.maxWidth - 10 * (columns - 1)) /
+                                  columns,
+                              child: swatch(data, k),
+                            ),
+                        ],
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 26),
+                ],
+                for (final group in groups.entries) ...[
+                  Text(
+                    spec.calibration && group.key == "Node & merging"
+                        ? "Node & signal loss"
+                        : group.key,
+                    style: caption,
+                  ),
+                  const SizedBox(height: 7),
+                  if (group.key == 'Panel status' &&
+                      group.value.every(spec.readOnly))
+                    panelStatus(data, group.value)
+                  else
+                    ColoredBox(
+                      color: panel,
+                      child: Column(
+                        children: [
+                          for (final k in group.value) ...[
+                            if (k != group.value.first)
+                              const Divider(
+                                height: 1,
+                                indent: 12,
+                                endIndent: 12,
+                                color: edge,
+                              ),
+                            field(data, k),
+                          ],
+                        ],
+                      ),
+                    ),
+                  const SizedBox(height: 20),
+                ],
+              ],
+            ),
+          ),
+        ),
+        if (data.dirty || saving)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        saving
+                            ? 'Sending…'
+                            : data.inheritedPreview
+                            ? impact(data)
+                            : '${data.changed.length} unsaved · ${impact(data)}',
+                        style: const TextStyle(color: accent),
+                      ),
+                      if (!saving)
+                        Text(
+                          changeSummary(data),
+                          style: const TextStyle(color: muted, fontSize: 12),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      if (spec.network)
+                        const Text(
+                          'Changing network settings may disconnect this node.',
+                          style: TextStyle(color: Colors.amber),
+                        ),
+                    ],
+                  ),
+                ),
+                TextButton(
+                  onPressed: busy ? null : () => discard(data),
+                  child: const Text('Discard'),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: busy ? null : () => write(data),
+                  child: const Text('Save'),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  SectionMenu menu(ValueChanged<String> onChoose) => SectionMenu(
+    sections: sections,
+    selected: selected,
+    choose: busy ? null : onChoose,
+    pending: api.pendingReboot,
+    dirty: current?.dirty ?? false,
+  );
+
+  Future<void> browse() async {
+    final path = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 18),
+          child: menu((key) => Navigator.pop(sheet, key)),
+        ),
+      ),
+    );
+    if (mounted && path != null) choose(path);
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-        appBar: AppBar(
-          title: Text(widget.ipaddress),
-          actions: [
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (_, constraints) {
+      final compact = constraints.maxWidth < 680;
+      if (compact || sections.isEmpty) return editorPane(compact);
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(width: 184, child: menu(choose)),
+          const VerticalDivider(width: 36, color: edge),
+          Expanded(child: editorPane(false)),
+        ],
+      );
+    },
+  );
+
+  Widget editorPane(bool compact) => Column(
+    children: [
+      if (sections.isNotEmpty)
+        Row(
+          children: [
+            if (compact)
+              IconButton(
+                tooltip: 'Browse sections',
+                onPressed: busy ? null : browse,
+                icon: const Icon(Icons.menu_open, color: accent),
+              ),
+            Expanded(
+              child: search != null
+                  ? TextField(
+                      autofocus: true,
+                      decoration: const InputDecoration(
+                        hintText: 'Filter this section',
+                        border: InputBorder.none,
+                      ),
+                      onChanged: (value) => setState(() => search = value),
+                    )
+                  : InkWell(
+                      onTap: compact && !busy ? browse : null,
+                      child: Text(
+                        sections[selected]!,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+            ),
             IconButton(
-                onPressed: () {
-                  print("Refresh all");
-                  // "forget" current node, then start over with...
-                  //         nodes.removeDevice(widget.ipaddress);
-                  this.getJSONData(widget.ipaddress, "/json/directory");
-                  setState(() {});
-                },
-                icon: Icon(Icons.refresh))
+              tooltip: search == null ? 'Filter settings' : 'Clear filter',
+              icon: Icon(
+                search == null ? Icons.search : Icons.close,
+                size: 20,
+                color: muted,
+              ),
+              onPressed: () =>
+                  setState(() => search = search == null ? '' : null),
+            ),
+            IconButton(
+              onPressed: busy ? null : () => load(selected),
+              tooltip: 'Reload section',
+              icon: const Icon(Icons.refresh_outlined, size: 19, color: muted),
+            ),
           ],
         ),
-        body: ListView(children: _buildDirectoryList()));
-  }
+      const Divider(height: 1, color: edge),
+      if (api.pendingReboot.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: 12),
+          child: Row(
+            children: [
+              const Icon(Icons.restart_alt, size: 18, color: Colors.amber),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Reboot from the device menu to apply ${api.pendingReboot.join(', ')}.',
+                  style: const TextStyle(color: Colors.amber),
+                ),
+              ),
+            ],
+          ),
+        ),
+      Expanded(
+        child: error != null
+            ? Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(error!),
+                    TextButton(
+                      onPressed: () => load(),
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              )
+            : current == null
+            ? const Center(child: CircularProgressIndicator())
+            : settings(current!),
+      ),
+    ],
+  );
 }

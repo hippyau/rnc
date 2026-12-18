@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.10)
 project(runner LANGUAGES CXX)
 
-set(BINARY_NAME "myapp")
-set(APPLICATION_ID "com.example.myapp")
+set(BINARY_NAME "rnc")
+set(APPLICATION_ID "io.github.hippyau.rnc")
 
 cmake_policy(SET CMP0063 NEW)
 
@@ -99,6 +99,10 @@ if(PLUGIN_BUNDLED_LIBRARIES)
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
 endif()
+
+# Include native assets produced by Dart package build hooks.
+install(DIRECTORY "${PROJECT_BUILD_DIR}native_assets/linux/"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime OPTIONAL)
 
 # Fully re-copy the assets directory on each build to avoid having stale files
 # from a previous install.
