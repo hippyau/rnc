@@ -6,7 +6,7 @@ RNC is a Flutter app for discovering and configuring lighting and timecode devic
 
 *Linux desktop screenshots use sample nodes. The connector pictures represent device functions. The available controls come from each node’s firmware.*
 
-[Build on Linux](#build-on-linux) · [Find a node](#find-a-node) · [Match two panels](#match-two-panels) · [Edit BigTC colours](#edit-bigtc-colours) · [Firmware compatibility](#firmware-compatibility)
+[Build on Linux](#build-on-linux) · [Find a node](#find-a-node) · [Match two panels](#match-two-panels) · [Edit LTC display colours](#edit-ltc-display-colours) · [Firmware compatibility](#firmware-compatibility)
 
 ## Build on Linux
 
@@ -84,11 +84,13 @@ Where available, **Half-duty PWM** uses shorter pulses. It requires brightness m
 
 **Live calibration** sends edits to device RAM. A preview can survive closing RNC. When RNC finds an existing preview, it shows the initial active values until you revert or save. Older builds stage edits locally until **Save**.
 
-## Edit BigTC colours
+## Edit LTC display colours
 
-Select BigTC and click a colour value. **Time** and **Colon** update as the display redraws. **Message** appears while a message is shown. **FPS**, **Info** and **Source** apply to the LTC RGB panel.
+Select your timecode node, open **Display** and click a colour value. In the screenshot, **BigTC** is the name given to the example node.
 
-![BigTC display settings and colour picker with live preview controls](docs/screenshots/bigtc-colour.png)
+On displays that support live colour preview, **Time** and **Colon** update as the display redraws. **Message** appears while a message is shown. **FPS**, **Info** and **Source** apply to the LTC RGB panel.
+
+![LTC display settings and colour picker with live preview controls](docs/screenshots/bigtc-colour.png)
 
 **Cancel** sends the opening colour back. **Done** stages the edit. **Save** writes the display file and resends changed colours. **Discard** sends back the saved colours. Preview delivery uses unacknowledged UDP. If the digits still show an old colour after saving, reboot from the device menu when it is safe to interrupt output.
 
@@ -101,7 +103,7 @@ RNC reads the device directory and chooses the format for each advertised path. 
 | Legacy files | `/json/directory` and wrapped `.txt` files | Send the wrapped file to `/json` |
 | Modern sections | `/json/config/directory` and plain section JSON | Send JSON to the advertised path, such as `/json/config/network` |
 | HUB75 live controls | `panel_preview` and `panel_pattern` in `config/dmxnode` | Preview via `/json/action/panel` and select patterns via `/json/action/pattern` |
-| BigTC colours | `ldisplay.txt` | UDP port 10258, `7seg!rgb#<index>RRGGBB`, indices 0–5 in the order listed above |
+| Legacy LTC display colours | `ldisplay.txt` | UDP port 10258, `7seg!rgb#<index>RRGGBB`, indices 0–5 in the order listed above |
 
 RNC uses `/json/status/identify` to distinguish numeric and boolean action flags. It excludes known read-only fields from saves and checks modern display layouts, HUB75 calibration and universe assignments by reading them back. Unconfirmed edits stay pending.
 
